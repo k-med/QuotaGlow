@@ -1,0 +1,33 @@
+name: Publish QuotaGlow 1.1.0
+on:
+  push:
+    branches: [release/1.1.0]
+permissions: {}
+jobs:
+  publish:
+    if: github.repository == 'k-med/QuotaGlow' && github.event.before == 'a7339ca8cd09653c1b8910a56f992eb3d1635416'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: a7339ca8cd09653c1b8910a56f992eb3d1635416
+          persist-credentials: false
+      - name: Package the tested commit
+        run: |
+          test "$(git rev-parse HEAD)" = "a7339ca8cd09653c1b8910a56f992eb3d1635416"
+          git archive --prefix=QuotaGlow-1.1.0/ --format=tar.gz -o QuotaGlow-1.1.0.tar.gz HEAD
+          cp docs/codex-usage.png QuotaGlow-demo.png
+          sha256sum QuotaGlow-1.1.0.tar.gz QuotaGlow-demo.png > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          printf '%s\n\n' '![Codex Usage with sample readings](https://raw.githubusercontent.com/k-med/QuotaGlow/a7339ca8cd09653c1b8910a56f992eb3d1635416/docs/codex-usage.png)' > release.md
+          cat docs/releases/1.1.0.md >> release.md
+      - name: Publish the versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v1.1.0 --target a7339ca8cd09653c1b8910a56f992eb3d1635416 \
+            --title 'QuotaGlow 1.1.0' --notes-file release.md \
+            QuotaGlow-1.1.0.tar.gz QuotaGlow-demo.png SHA256SUMS
