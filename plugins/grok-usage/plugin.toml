@@ -1,0 +1,90 @@
+id = "k-med/grok-usage"
+name = "Grok Usage"
+version = "1.0.0"
+plugin_api = 55
+author = "k-med"
+description = "Grok usage, plan benefits, credits, billing and activity."
+icon = "brand-x"
+
+[[setting]]
+key = "bar_style"
+type = "select"
+label_key = "settings.bar_style.label"
+description_key = "settings.bar_style.description"
+default = "sleek"
+options = [
+  { value = "sleek", label_key = "settings.bar_style.sleek" },
+  { value = "minimal", label_key = "settings.bar_style.minimal" },
+  { value = "labeled", label_key = "settings.bar_style.labeled" },
+]
+
+[[setting]]
+key = "usage_target_percent"
+type = "int"
+label_key = "settings.usage_target_percent.label"
+description_key = "settings.usage_target_percent.description"
+default = 100
+min = 1
+max = 100
+step = 1
+
+[[setting]]
+key = "plan_tier"
+type = "select"
+label_key = "settings.plan_tier.label"
+description_key = "settings.plan_tier.description"
+default = "auto"
+options = [
+  { value = "auto", label_key = "settings.plan_tier.auto" },
+  { value = "free", label_key = "settings.plan_tier.free" },
+  { value = "plus", label_key = "settings.plan_tier.plus" },
+  { value = "premium", label_key = "settings.plan_tier.premium" },
+  { value = "super", label_key = "settings.plan_tier.super" },
+  { value = "supergrok_heavy", label_key = "settings.plan_tier.supergrok_heavy" },
+  { value = "x_super", label_key = "settings.plan_tier.x_super" },
+  { value = "ultra", label_key = "settings.plan_tier.ultra" },
+  { value = "team", label_key = "settings.plan_tier.team" },
+  { value = "enterprise", label_key = "settings.plan_tier.enterprise" },
+]
+
+[[setting]]
+key = "billing_amount_usd"
+type = "string"
+label_key = "settings.billing_amount_usd.label"
+description_key = "settings.billing_amount_usd.description"
+default = ""
+
+[[setting]]
+key = "billing_amount_aud"
+type = "string"
+label_key = "settings.billing_amount_aud.label"
+description_key = "settings.billing_amount_aud.description"
+default = ""
+
+[[setting]]
+key = "billing_date"
+type = "string"
+label_key = "settings.billing_date.label"
+description_key = "settings.billing_date.description"
+default = ""
+
+[[setting]]
+key = "billing_cycle"
+type = "select"
+label_key = "settings.billing_cycle.label"
+default = "monthly"
+options = [
+  { value = "monthly", label_key = "settings.billing_cycle.monthly" },
+  { value = "yearly", label_key = "settings.billing_cycle.yearly" },
+]
+
+[[widget]]
+id = "usage"
+entry = "widget.luau"
+
+[[panel]]
+id = "details"
+entry = "panel.luau"
+width = 560
+height = 640
+placement = "attached"

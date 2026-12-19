@@ -1,0 +1,1435 @@
+#!/usr/bin/env -S python3 -IB
+"""Read-only Grok usage collector and Noctalia presentation adapter."""
+
+import argparse
+import calendar
+import fcntl
+import hashlib
+import itertools
+import json
+import math
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import xml.etree.ElementTree as ET
+from collections import defaultdict
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+HOME = Path.home()
+GROK_HOME = Path(os.environ.get("GROK_HOME", HOME / ".grok"))
+CACHE_ROOT = Path(os.environ.get("XDG_CACHE_HOME", ""))
+if not CACHE_ROOT.is_absolute():
+    CACHE_ROOT = HOME / ".cache"
+CACHE = CACHE_ROOT / "quotaglow" / "grok"
+SNAPSHOT = CACHE / "snapshot.json"
+STATE = CACHE / "refresh.json"
+TOKEN_INDEX = CACHE / "token-index.json"
+EXCHANGE_RATE = CACHE / "usd-aud.json"
+EXCHANGE_RATE_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"
+DEFAULT_DASHBOARD_URL = "https://grok.com/?_s=usage"
+DEFAULT_UPGRADE_URL = "https://grok.com/supergrok"
+DEFAULT_GUIDE_URL = "https://docs.grok.com/grok/faq"
+INTERVAL = 60
+MIN_VALID_RESET_TS = 86400  # Guard against 1970-01-01T00:00:00Z unset sentinels.
+
+PLAN_LABELS = {
+    "x_super": "X Super",
+    "free": "Free",
+    "plus": "X Plus",
+    "x_plus": "X Plus",
+    "premium": "X Premium",
+    "x_premium": "X Premium",
+    "premium_plus": "X Premium+",
+    "x_premium_plus": "X Premium+",
+    "super": "SuperGrok",
+    "supergrok": "SuperGrok",
+    "super_grok": "SuperGrok",
+    "supergrok_heavy": "SuperGrok Heavy",
+    "heavy": "SuperGrok Heavy",
+    "ultra": "Grok Ultra",
+    "grok_ultra": "Grok Ultra",
+    "team": "Grok Teams",
+    "teams": "Grok Teams",
+    "business": "Grok Business",
+    "enterprise": "Grok Enterprise",
+    "payg": "xAI API (Pay As You Go)",
+    "api": "xAI API (Pay As You Go)",
+    "grok": "Grok",
+}
+
+PRODUCT_LABELS = {
+    "grokbuild": "Grok Build",
+    "grok_build": "Grok Build",
+    "grokbot": "Grok Bot",
+    "grok_bot": "Grok Bot",
+    "grokchat": "Grok Chat",
+    "grok_chat": "Grok Chat",
+    "grokimagine": "Grok Imagine",
+    "grok_imagine": "Grok Imagine",
+    "grokappbuilder": "Grok App Builder",
+    "grok_app_builder": "Grok App Builder",
+    "grokvoice": "Grok Voice",
+    "grok_voice": "Grok Voice",
+    "automations": "Automations",
+    "api": "API",
+}
+
+
+class AuthenticationRequiredError(RuntimeError):
+    """Raised when the local Grok CLI is not signed in."""
+
+
+def number(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def label(value, default="", limit=128):
+    text = str(value or "").strip()[:limit]
+    if "://" in text or text.startswith("/"):
+        return default
+    return text if text and re.fullmatch(r"[A-Za-z0-9 _./()+:,&#-]*", text) else default
+
+
+def cents_value(raw):
+    """Extract an integer/float US-cent amount from a Cent wrapper ({val: N}) or scalar."""
+    if isinstance(raw, dict):
+        if "val" in raw:
+            return number(raw.get("val"))
+        if "cents" in raw:
+            return number(raw.get("cents"))
+        return None
+    return number(raw)
+
+
+def format_usd_cents(cents):
+    if cents is None:
+        return "Not reported"
+    dollars = Decimal(str(cents)) / Decimal(100)
+    return f"US${dollars:,.2f}"
+
+
+def parse_timestamp(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, dict):
+        secs = number(value.get("seconds"))
+        if secs is not None:
+            nanos = number(value.get("nanos")) or 0.0
+            stamp = secs + nanos / 1e9
+            return stamp if math.isfinite(stamp) and stamp > MIN_VALID_RESET_TS else None
+        return None
+    if isinstance(value, (int, float)):
+        stamp = float(value)
+        if not math.isfinite(stamp):
+            return None
+        if stamp > 1e12:
+            stamp /= 1000.0
+        return stamp if stamp > MIN_VALID_RESET_TS else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        num = number(text)
+        if num is not None:
+            if num > 1e12:
+                num /= 1000.0
+            return num if num > MIN_VALID_RESET_TS else None
+        try:
+            stamp = datetime.fromisoformat(text).timestamp()
+            return stamp if math.isfinite(stamp) and stamp > MIN_VALID_RESET_TS else None
+        except ValueError:
+            return None
+    return None
+
+
+def load(path, default=None):
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else default
+    except (OSError, ValueError):
+        return default
+
+
+def save(path, data):
+    CACHE.mkdir(parents=True, mode=0o700, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=CACHE, delete=False) as handle:
+            temporary = Path(handle.name)
+            json.dump(data, handle)
+        os.replace(temporary, path)
+    finally:
+        if temporary:
+            temporary.unlink(missing_ok=True)
+
+
+def grok_executable():
+    for candidate in (HOME / ".local/bin/grok", GROK_HOME / "bin/grok"):
+        if candidate.exists():
+            return str(candidate)
+    return shutil.which("grok") or "grok"
+
+
+def clean_tier_code(raw):
+    text = str(raw or "").strip().lower()
+    if not text:
+        return ""
+    for prefix in ("subscription_tier_", "tier_", "plan_"):
+        text = text.removeprefix(prefix)
+    text = re.sub(r"[^a-z0-9]+", "_", text).strip("_")
+    return text
+
+
+def infer_window_minutes(period, period_start, period_end, is_unified, has_monthly_limit):
+    raw_type = str((period or {}).get("type") or (period or {}).get("periodType") or "").upper()
+    if "WEEKLY" in raw_type or "7D" in raw_type:
+        return 10080.0
+    if "MONTHLY" in raw_type or "30D" in raw_type:
+        return 43200.0
+    if "DAILY" in raw_type or "24H" in raw_type:
+        return 1440.0
+    if "5H" in raw_type or "FIVE_HOUR" in raw_type:
+        return 300.0
+    if period_start is not None and period_end is not None and period_end > period_start:
+        span_mins = (period_end - period_start) / 60.0
+        if 6.5 * 1440 <= span_mins <= 7.5 * 1440:
+            return 10080.0
+        if 27 * 1440 <= span_mins <= 32 * 1440:
+            return 43200.0
+        if 0.9 * 1440 <= span_mins <= 1.1 * 1440:
+            return 1440.0
+        if 280 <= span_mins <= 320:
+            return 300.0
+        if span_mins >= 1:
+            return round(span_mins)
+    if is_unified:
+        return 10080.0
+    if has_monthly_limit:
+        return 43200.0
+    return 10080.0
+
+
+def normalize_auto_topup(raw):
+    if not isinstance(raw, dict):
+        return None
+    rule = raw.get("rule") or raw.get("autoTopupRule") or raw.get("auto_topup_rule") or raw
+    if not isinstance(rule, dict):
+        return None
+    has_any = any(
+        key in rule
+        for key in ("enabled", "minBeforeHittingSl", "topupAmount", "maxAmountPerMonth")
+    )
+    if not has_any:
+        return None
+    return {
+        "enabled": rule.get("enabled") is True,
+        "min_threshold_cents": cents_value(rule.get("minBeforeHittingSl")),
+        "topup_amount_cents": cents_value(rule.get("topupAmount")),
+        "max_per_month_cents": cents_value(rule.get("maxAmountPerMonth")),
+    }
+
+
+def normalize_product_name(raw):
+    cleaned = label(raw, "", limit=64)
+    if not cleaned:
+        return ""
+    key = re.sub(r"[^a-z0-9]+", "_", cleaned.lower()).strip("_")
+    return PRODUCT_LABELS.get(key, cleaned)
+
+
+def normalize_billing(
+    billing_raw,
+    topup_raw=None,
+    init_meta=None,
+    tokens=None,
+    daily=None,
+    sampled_at=None,
+):
+    """Allowlist numerical billing/quota fields only; never persist tokens or PII."""
+    now = time.time() if sampled_at is None else sampled_at
+    init_meta = init_meta or {}
+    if not isinstance(billing_raw, dict):
+        raise TypeError("Invalid Grok billing response")
+
+    config = billing_raw.get("config")
+    if not isinstance(config, dict):
+        config = billing_raw
+
+    is_unified = (config.get("isUnifiedBillingUser") is True) or (
+        config.get("is_unified_billing_user") is True
+    )
+    on_demand_enabled = (
+        billing_raw.get("on_demand_enabled") is True
+        or billing_raw.get("onDemandEnabled") is True
+        or config.get("on_demand_enabled") is True
+    )
+    tier_code = clean_tier_code(
+        billing_raw.get("subscription_tier")
+        or billing_raw.get("subscriptionTier")
+        or billing_raw.get("plan")
+        or config.get("subscription_tier")
+        or config.get("subscriptionTier")
+    )
+
+    tier_source = "account" if tier_code else "inferred"
+    tier_code = tier_code or clean_tier_code(billing_raw.get("plan_hint"))
+
+    period = config.get("currentPeriod") or config.get("current_period") or {}
+    if not isinstance(period, dict):
+        period = {}
+    period_start = parse_timestamp(
+        period.get("start")
+        or config.get("billingPeriodStart")
+        or config.get("billing_period_start")
+    )
+    period_end = parse_timestamp(
+        period.get("end")
+        or config.get("billingPeriodEnd")
+        or config.get("billing_period_end")
+    )
+
+    monthly_limit_cents = cents_value(config.get("monthlyLimit", config.get("monthly_limit")))
+    on_demand_cap_cents = cents_value(config.get("onDemandCap", config.get("on_demand_cap")))
+    prepaid_balance_cents = cents_value(
+        config.get("prepaidBalance", config.get("prepaid_balance", billing_raw.get("prepaid_balance")))
+    )
+    on_demand_used_cents = cents_value(config.get("onDemandUsed", config.get("on_demand_used")))
+    included_used_cents = cents_value(
+        config.get("includedUsed", config.get("included_used", config.get("used")))
+    )
+
+    history = []
+    for entry in config.get("history") or []:
+        if not isinstance(entry, dict):
+            continue
+        cycle = entry.get("billingCycle") or entry.get("billing_cycle") or {}
+        year = number(cycle.get("year")) if isinstance(cycle, dict) else None
+        month = number(cycle.get("month")) if isinstance(cycle, dict) else None
+        inc = cents_value(entry.get("includedUsed", entry.get("included_used")))
+        ond = cents_value(entry.get("onDemandUsed", entry.get("on_demand_used")))
+        tot = cents_value(entry.get("totalUsed", entry.get("total_used")))
+        if year is not None and month is not None and 1 <= int(month) <= 12:
+            history.append({
+                "year": int(year),
+                "month": int(month),
+                "label": f"{int(year):04d}-{int(month):02d}",
+                "included_cents": inc,
+                "on_demand_cents": ond,
+                "total_cents": tot,
+            })
+    history.sort(key=lambda item: (item["year"], item["month"]))
+    history = history[-6:]
+
+    if history:
+        latest = history[-1]
+        if included_used_cents is None and latest["included_cents"] is not None:
+            included_used_cents = latest["included_cents"]
+        if on_demand_used_cents is None and latest["on_demand_cents"] is not None:
+            on_demand_used_cents = latest["on_demand_cents"]
+
+    raw_pct = number(config.get("creditUsagePercent", config.get("credit_usage_percent")))
+    if raw_pct is None and included_used_cents is not None and monthly_limit_cents and monthly_limit_cents > 0:
+        raw_pct = (included_used_cents / monthly_limit_cents) * 100.0
+
+    # A tier or billing period alone cannot establish remaining capacity.
+    if raw_pct is None:
+        raise RuntimeError("No Grok billing quota reported")
+
+    used = round(min(100.0, max(0.0, raw_pct)), 1)
+    if raw_pct < 100.0 and used >= 100.0:
+        used = 99.9
+    if raw_pct > 0.0 and used <= 0.0:
+        used = 0.1
+
+    minutes = infer_window_minutes(
+        period, period_start, period_end, is_unified, monthly_limit_cents is not None
+    )
+
+    product_usage = []
+    for row in config.get("productUsage") or billing_raw.get("productUsage") or []:
+        if not isinstance(row, dict):
+            continue
+        name = normalize_product_name(row.get("product") or row.get("name"))
+        pct = number(row.get("usagePercent", row.get("usage_percent", row.get("percent"))))
+        if name and pct is not None:
+            product_usage.append({"product": name, "used": round(max(0.0, pct), 1)})
+
+    active_model = label(init_meta.get("active_model"), "")
+    available_models = [
+        label(name, "", limit=64)
+        for name in (init_meta.get("available_models") or [])
+        if label(name, "", limit=64)
+    ][:8]
+    model_summary = ", ".join(available_models)
+
+    pool_title = "Grok Shared Pool" if is_unified else "Grok Included Allowance"
+    main_window = {
+        "id": "grok-weekly" if minutes == 10080.0 else "grok-monthly" if minutes == 43200.0 else "grok-pool",
+        "used": used,
+        "minutes": minutes,
+        "reset_at": period_end,
+        "started_at": period_start,
+    }
+    buckets = [{
+        "id": "grok",
+        "name": pool_title,
+        "model": model_summary,
+        "windows": [main_window],
+        "disabled": config.get("blocked") is True,
+        "sampled_at": now,
+    }]
+
+    if on_demand_enabled and on_demand_cap_cents and on_demand_cap_cents > 0:
+        od_used_cents = max(0.0, on_demand_used_cents or 0.0)
+        od_pct = round(min(100.0, (od_used_cents / on_demand_cap_cents) * 100.0), 1)
+        buckets.append({
+            "id": "on-demand",
+            "name": "On-Demand Overages",
+            "model": f"{format_usd_cents(od_used_cents)} of {format_usd_cents(on_demand_cap_cents)} cap",
+            "windows": [{
+                "id": "grok-on-demand",
+                "used": od_pct,
+                "minutes": 43200.0,
+                "reset_at": period_end,
+                "started_at": period_start,
+            }],
+            "disabled": False,
+            "sampled_at": now,
+        })
+
+    return {
+        "source": "native",
+        "sampled_at": now,
+        "plan": tier_code,
+        "plan_source": tier_source,
+        "is_unified_billing": is_unified,
+        "on_demand_enabled": on_demand_enabled,
+        "prepaid_balance_cents": prepaid_balance_cents,
+        "monthly_limit_cents": monthly_limit_cents,
+        "on_demand_cap_cents": on_demand_cap_cents,
+        "on_demand_used_cents": on_demand_used_cents,
+        "included_used_cents": included_used_cents,
+        "auto_topup": normalize_auto_topup(topup_raw or config.get("autoTopupRule")),
+        "product_usage": product_usage,
+        "history": history,
+        "active_model": active_model,
+        "cli_version": label(init_meta.get("agent_version"), "", limit=32),
+        "account_blocked": config.get("blocked") is True,
+        "buckets": buckets,
+        "tokens": tokens or {},
+        "daily": daily or [],
+    }
+
+
+def check_command(executable):
+    """Fail closed if this CLI could treat a subcommand as a prompt."""
+    result = subprocess.run(
+        [executable, "--help"], stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10, check=False,
+    )
+    if not re.search(r"(?m)^\s*agent\s+", result.stdout):
+        raise RuntimeError("CLI lacks the required agent subcommand")
+
+
+class GrokAcpClient:
+    """Ephemeral read-only ACP JSON-RPC client over `grok agent --no-leader stdio`."""
+
+    def __enter__(self):
+        executable = grok_executable()
+        check_command(executable)
+        env = dict(os.environ)
+        env["GROK_TELEMETRY_ENABLED"] = "0"
+        env["DISABLE_TELEMETRY"] = "1"
+        env["DISABLE_ERROR_REPORTING"] = "1"
+        self.process = subprocess.Popen(
+            [executable, "agent", "--no-leader", "stdio"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        self.messages = queue.Queue()
+        self.sequence = 0
+        self.deadline = time.monotonic() + 35
+        self.init_result = {}
+
+        def read():
+            for line in self.process.stdout:
+                try:
+                    message = json.loads(line)
+                    if isinstance(message, dict):
+                        self.messages.put(message)
+                except ValueError:
+                    pass
+            self.messages.put(None)
+
+        threading.Thread(target=read, daemon=True).start()
+        try:
+            self.init_result = self.call(
+                "initialize",
+                {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {"name": "noctalia_grok_usage", "version": "1.0.0"},
+                },
+            )
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def send(self, data):
+        self.process.stdin.write(json.dumps(data) + "\n")
+        self.process.stdin.flush()
+
+    def call(self, method, params=None):
+        self.sequence += 1
+        request = {
+            "jsonrpc": "2.0",
+            "id": self.sequence,
+            "method": method,
+            "params": {} if params is None else params,
+        }
+        self.send(request)
+        while True:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Grok usage request timed out")
+            try:
+                response = self.messages.get(timeout=remaining)
+            except queue.Empty:
+                raise TimeoutError("Grok usage request timed out") from None
+            if response is None:
+                raise RuntimeError("Grok account service unavailable")
+            if response.get("id") == self.sequence:
+                if "error" in response:
+                    err = response["error"] or {}
+                    code = err.get("code")
+                    msg = f"{err.get('message', '')} {err.get('data', '')}".lower()
+                    if code == -32000 or "authentication required" in msg or "unauthenticated" in msg or "sign in" in msg:
+                        raise AuthenticationRequiredError("Grok CLI is not signed in")
+                    raise RuntimeError("Grok billing endpoint unavailable")
+                return response.get("result") or {}
+            if "id" in response and "method" in response:
+                self.send({
+                    "jsonrpc": "2.0",
+                    "id": response["id"],
+                    "error": {"code": -32601, "message": "Read-only usage client"},
+                })
+
+    def __exit__(self, *_):
+        if self.process.poll() is None:
+            try:
+                os.killpg(self.process.pid, signal.SIGTERM)
+                self.process.wait(timeout=3)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                if self.process.poll() is None:
+                    try:
+                        os.killpg(self.process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    self.process.wait()
+        for handle in (self.process.stdin, self.process.stdout):
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+
+def extract_init_meta(init_result):
+    meta = (init_result or {}).get("_meta") or {}
+    model_state = meta.get("modelState") or {}
+    available = []
+    for row in model_state.get("availableModels") or []:
+        if isinstance(row, dict):
+            name = label(row.get("name") or row.get("modelId"), "", limit=64)
+            if name and name not in available:
+                available.append(name)
+    return {
+        "active_model": label(model_state.get("currentModelId"), "", limit=64),
+        "available_models": available,
+        "agent_version": label(meta.get("agentVersion"), "", limit=32),
+    }
+
+
+def scan_session_usage_file(path):
+    """Extract only numerical token counts and local dates from a Grok session usage.json."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+
+    daily = defaultdict(int)
+    total_tokens = 0
+    cache_read_tokens = 0
+    reasoning_tokens = 0
+
+    turns = raw.get("turns")
+    if isinstance(turns, list) and turns:
+        for turn in turns:
+            if not isinstance(turn, dict):
+                continue
+            usage_obj = turn.get("usage") if isinstance(turn.get("usage"), dict) else turn
+            inp = number(usage_obj.get("inputTokens", usage_obj.get("input_tokens"))) or 0.0
+            out = number(usage_obj.get("outputTokens", usage_obj.get("output_tokens"))) or 0.0
+            tot = number(usage_obj.get("totalTokens", usage_obj.get("total_tokens")))
+            cache = number(usage_obj.get("cacheReadTokens", usage_obj.get("cache_read_tokens"))) or 0.0
+            reas = number(usage_obj.get("reasoningTokens", usage_obj.get("reasoning_tokens"))) or 0.0
+            step_total = int(max(0, tot)) if tot is not None else int(max(0, inp)) + int(max(0, out))
+            total_tokens += step_total
+            if cache > 0:
+                cache_read_tokens += int(cache)
+            if reas > 0:
+                reasoning_tokens += int(reas)
+            stamp = parse_timestamp(turn.get("endedAt") or turn.get("timestamp") or raw.get("updatedAt"))
+            if stamp is not None and step_total > 0:
+                day = datetime.fromtimestamp(stamp).astimezone().date().isoformat()
+                daily[day] += step_total
+    else:
+        summary = raw.get("session") if isinstance(raw.get("session"), dict) else raw
+        inp = number(summary.get("inputTokens", summary.get("input_tokens"))) or 0.0
+        out = number(summary.get("outputTokens", summary.get("output_tokens"))) or 0.0
+        tot = number(summary.get("totalTokens", summary.get("total_tokens")))
+        cache = number(summary.get("cacheReadTokens", summary.get("cache_read_tokens"))) or 0.0
+        reas = number(summary.get("reasoningTokens", summary.get("reasoning_tokens"))) or 0.0
+        total_tokens = int(max(0, tot)) if tot is not None else int(max(0, inp)) + int(max(0, out))
+        cache_read_tokens = int(max(0, cache))
+        reasoning_tokens = int(max(0, reas))
+        stamp = parse_timestamp(raw.get("updatedAt"))
+        if stamp is not None and total_tokens > 0:
+            day = datetime.fromtimestamp(stamp).astimezone().date().isoformat()
+            daily[day] += total_tokens
+
+    return {
+        "total_tokens": total_tokens,
+        "cache_read_tokens": cache_read_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "daily": dict(daily),
+    }
+
+
+def compute_streaks(active_dates, today):
+    if not active_dates:
+        return 0, 0
+    ordered = sorted(active_dates)
+    longest = 1
+    run = 1
+    for prev, curr in itertools.pairwise(ordered):
+        if (curr - prev).days == 1:
+            run += 1
+            longest = max(longest, run)
+        else:
+            run = 1
+    current = 0
+    cursor = today if today in active_dates else (today - timedelta(days=1))
+    while cursor in active_dates:
+        current += 1
+        cursor -= timedelta(days=1)
+    return current, longest
+
+
+def collect_local_tokens(now=None, sessions_root=None):
+    """Aggregate numerical token totals from local Grok CLI sessions with mtime caching."""
+    if os.environ.get("QUOTAGLOW_LOCAL_STATS") != "1":
+        return {}, []
+    now = time.time() if now is None else now
+    root = sessions_root if sessions_root is not None else (GROK_HOME / "sessions")
+    index = load(TOKEN_INDEX, {}) or {}
+    files_cache = index.get("files") if isinstance(index.get("files"), dict) else {}
+    new_files_cache = {}
+    daily_totals = defaultdict(int)
+    lifetime_tokens = 0
+    cache_read_tokens = 0
+    reasoning_tokens = 0
+    changed = False
+
+    if root.is_dir():
+        for path in root.glob("*/*/usage.json"):
+            key = hashlib.sha256(os.fsencode(path)).hexdigest()
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            cached = files_cache.get(key)
+            if (
+                isinstance(cached, dict)
+                and cached.get("mtime_ns") == st.st_mtime_ns
+                and cached.get("size") == st.st_size
+                and isinstance(cached.get("daily"), dict)
+            ):
+                entry = cached
+            else:
+                scanned = scan_session_usage_file(path)
+                if scanned is None:
+                    continue
+                entry = {
+                    "mtime_ns": st.st_mtime_ns,
+                    "size": st.st_size,
+                    "total_tokens": scanned["total_tokens"],
+                    "cache_read_tokens": scanned["cache_read_tokens"],
+                    "reasoning_tokens": scanned["reasoning_tokens"],
+                    "daily": scanned["daily"],
+                }
+                changed = True
+            new_files_cache[key] = entry
+            lifetime_tokens += int(entry.get("total_tokens") or 0)
+            cache_read_tokens += int(entry.get("cache_read_tokens") or 0)
+            reasoning_tokens += int(entry.get("reasoning_tokens") or 0)
+            for day, count in (entry.get("daily") or {}).items():
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(day)) and isinstance(count, (int, float)):
+                    daily_totals[day] += int(count)
+
+    if changed or len(new_files_cache) != len(files_cache):
+        save(TOKEN_INDEX, {"files": new_files_cache})
+
+    if not daily_totals and lifetime_tokens == 0:
+        return {}, []
+
+    active_dates = set()
+    for day, count in daily_totals.items():
+        if count > 0:
+            try:
+                active_dates.add(date.fromisoformat(day))
+            except ValueError:
+                pass
+    today = datetime.fromtimestamp(now).astimezone().date()
+    current_streak, longest_streak = compute_streaks(active_dates, today)
+    peak_daily = max(daily_totals.values(), default=0)
+    daily_list = [
+        {"date": day, "tokens": float(tokens)}
+        for day, tokens in sorted(daily_totals.items())
+    ][-90:]
+    tokens_summary = {
+        "lifetimeTokens": float(lifetime_tokens),
+        "cacheReadTokens": float(cache_read_tokens),
+        "reasoningTokens": float(reasoning_tokens),
+        "peakDailyTokens": float(peak_daily),
+        "currentStreakDays": float(current_streak),
+        "longestStreakDays": float(longest_streak),
+    }
+    return tokens_summary, daily_list
+
+
+def native_snapshot():
+    with GrokAcpClient() as client:
+        init_meta = extract_init_meta(client.init_result)
+        billing_raw = client.call("_x.ai/billing")
+        try:
+            topup_raw = client.call("_x.ai/auto-topup-rule")
+        except (RuntimeError, TimeoutError):
+            topup_raw = None
+    tokens, daily = collect_local_tokens()
+    return normalize_billing(
+        billing_raw,
+        topup_raw=topup_raw,
+        init_meta=init_meta,
+        tokens=tokens,
+        daily=daily,
+    )
+
+
+def normalize_exchange_rate(raw, now):
+    if not isinstance(raw, dict) or raw.get("base") != "USD" or raw.get("quote") != "AUD":
+        return None
+    rate = number(raw.get("rate"))
+    try:
+        published = date.fromisoformat(str(raw.get("date", "")))
+    except ValueError:
+        return None
+    if rate is None or rate <= 0 or published > datetime.fromtimestamp(now, UTC).date():
+        return None
+    return {"base": "USD", "quote": "AUD", "rate": rate, "date": published.isoformat()}
+
+
+def ecb_exchange_rate(payload, now):
+    root = ET.fromstring(payload)
+    for observation in root.iter():
+        if "time" not in observation.attrib:
+            continue
+        rates = {row.get("currency"): number(row.get("rate")) for row in observation}
+        usd, aud = rates.get("USD"), rates.get("AUD")
+        if usd is None or aud is None or usd <= 0 or aud <= 0:
+            continue
+        result = normalize_exchange_rate(
+            {"base": "USD", "quote": "AUD", "rate": aud / usd, "date": observation.get("time")},
+            now,
+        )
+        if result:
+            return result
+    raise ValueError("No valid USD/AUD exchange rate reported")
+
+
+def refresh_exchange_rate():
+    """Refresh public reference rates daily; retain the last rate on failure."""
+    now = time.time()
+    cached = load(EXCHANGE_RATE, {})
+    age = now - (number(cached.get("retrieved_at")) or 0)
+    retry_age = now - (number(cached.get("attempted_at")) or 0)
+    if normalize_exchange_rate(cached, now) and 0 <= age < 86400:
+        return
+    if 0 <= retry_age < 3600:
+        return
+    cached["attempted_at"] = now
+    save(EXCHANGE_RATE, cached)
+    try:
+        request = Request(EXCHANGE_RATE_URL, headers={"User-Agent": "Noctalia-Grok-Usage/1.0"})
+        with urlopen(request, timeout=8) as response:
+            payload = response.read(65537)
+        if len(payload) > 65536:
+            raise ValueError("Exchange-rate response too large")
+        result = ecb_exchange_rate(payload, now)
+        result.update({"retrieved_at": now, "attempted_at": now})
+        save(EXCHANGE_RATE, result)
+    except (OSError, ValueError, ET.ParseError):
+        pass
+
+
+def refresh_worker(force=False, with_exchange_rate=False):
+    CACHE.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with (CACHE / "refresh.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        state = load(STATE, {})
+        now = time.time()
+        if now - state.get("attempted_at", 0) < (10 if force else INTERVAL):
+            return
+        save(STATE, {"attempted_at": now, "refreshing": True, "auth_required": state.get("auth_required", False)})
+        try:
+            data = native_snapshot()
+            save(SNAPSHOT, data)
+            save(STATE, {"attempted_at": now, "refreshing": False, "ok": True, "auth_required": False})
+        except AuthenticationRequiredError:
+            save(
+                STATE,
+                {
+                    "attempted_at": now,
+                    "refreshing": False,
+                    "ok": False,
+                    "auth_required": True,
+                    "message": "Not signed in to Grok CLI. Run 'grok login' in a terminal, then refresh.",
+                },
+            )
+        except (OSError, RuntimeError, TimeoutError, ValueError, TypeError, AttributeError, OverflowError, subprocess.SubprocessError):
+            save(
+                STATE,
+                {
+                    "attempted_at": now,
+                    "refreshing": False,
+                    "ok": False,
+                    "auth_required": False,
+                    "message": "Live account refresh unavailable. Check 'grok login' and connectivity.",
+                },
+            )
+        if with_exchange_rate:
+            refresh_exchange_rate()
+
+
+def schedule_refresh(force=False, with_exchange_rate=False):
+    state = load(STATE, {})
+    if time.time() - state.get("attempted_at", 0) >= (10 if force else INTERVAL):
+        command = [sys.executable, "-IB", str(Path(__file__).resolve()), "--refresh-worker"]
+        if force:
+            command.append("--force")
+        if with_exchange_rate:
+            command.append("--with-exchange-rate")
+        subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
+def duration(seconds):
+    if seconds is None:
+        return "Not reported"
+    seconds = max(0, int(seconds))
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    return f"{days}d {hours}h" if days else f"{hours}h {minutes}m" if hours else f"{minutes}m" if minutes else "<1m"
+
+
+def compact_reset(reset_at, now):
+    if reset_at is None:
+        return ""
+    seconds = reset_at - now
+    if seconds <= 0:
+        return "now"
+    if seconds < 3600:
+        return f"{max(1, int(seconds // 60))}m"
+    if seconds < 86400:
+        return f"{max(1, round(seconds / 3600))}h"
+    return f"{max(1, round(seconds / 86400))}d"
+
+
+def window_label(minutes):
+    if not minutes:
+        return "Pool"
+    if minutes == 10080:
+        return "7d"
+    if minutes == 43200:
+        return "30d"
+    if minutes % 1440 == 0:
+        return f"{minutes / 1440:g}d"
+    if minutes % 60 == 0:
+        return f"{minutes / 60:g}h"
+    return f"{minutes:g}m"
+
+
+def clock(stamp):
+    if stamp is None:
+        return "Not reported"
+    try:
+        return datetime.fromtimestamp(stamp).astimezone().strftime("%a %d %b · %H:%M %Z")
+    except (ValueError, OSError, OverflowError):
+        return "Not reported"
+
+
+def subscription_details(settings, now, exchange_rate=None):
+    """Show a user-supplied billing schedule, independently of quota resets."""
+    result = {
+        "cost": "Not set", "next_payment": "Not set", "countdown": "",
+        "days_until_payment": None, "color": "on_surface_variant",
+        "original_cost": "", "exchange_rate_note": "", "estimated": False,
+    }
+    messages = []
+    charge = str(settings.get("amount_aud") or "").strip()
+    usd_charge = str(settings.get("amount_usd") or "").strip()
+    payment_date = str(settings.get("payment_date") or "").strip()
+    cycle = settings.get("cycle", "monthly")
+    interval = {"monthly": 1, "yearly": 12}.get(cycle)
+    if interval is None:
+        result["note"] = "Choose monthly or yearly in Settings."
+        return result
+    period = "month" if cycle == "monthly" else "year"
+    valid_usd = re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,2})?", usd_charge)
+    if valid_usd:
+        result["original_cost"] = f"US${Decimal(usd_charge):,.2f} / {period}"
+    if charge:
+        if re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,2})?", charge):
+            result["cost"] = f"A${Decimal(charge):,.2f} / {period}"
+        else:
+            messages.append("Enter a valid AUD amount with up to two decimal places.")
+    elif usd_charge:
+        if valid_usd:
+            fx = normalize_exchange_rate(exchange_rate, now)
+            result["estimated"] = True
+            if fx:
+                converted = Decimal(usd_charge) * Decimal(str(fx["rate"]))
+                result["cost"] = f"≈ A${converted:,.2f} / {period}"
+                published = date.fromisoformat(fx["date"])
+                old = (datetime.fromtimestamp(now, UTC).date() - published).days > 7
+                result["exchange_rate_note"] = ("Cached " if old else "") + f"ECB rate · {published:%d %b %Y}: US$1 = A${fx['rate']:.4f}"
+                messages.append("AUD estimate; exchange rates, taxes and bank fees may change the final charge.")
+            else:
+                result["cost"] = "Rate unavailable"
+                messages.append("The AUD estimate will appear when an exchange rate is available.")
+        else:
+            messages.append("Enter a valid USD amount with up to two decimal places.")
+    else:
+        messages.append("Add your subscription cost in Settings.")
+    if payment_date:
+        try:
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", payment_date):
+                raise ValueError("Expected YYYY-MM-DD")
+            anchor = date.fromisoformat(payment_date)
+            today = datetime.fromtimestamp(now).astimezone().date()
+            next_payment = anchor
+            if anchor < today:
+                months = (today.year - anchor.year) * 12 + today.month - anchor.month
+                first_offset = months // interval * interval
+                for offset in (first_offset, first_offset + interval):
+                    year, month = divmod(anchor.year * 12 + anchor.month - 1 + offset, 12)
+                    month += 1
+                    day = min(anchor.day, calendar.monthrange(year, month)[1])
+                    next_payment = date(year, month, day)
+                    if next_payment >= today:
+                        break
+            days_left = (next_payment - today).days
+            result.update({
+                "next_payment": next_payment.strftime("%a %d %b %Y"),
+                "next_payment_date": next_payment.isoformat(),
+                "days_until_payment": days_left,
+                "countdown": "Due today" if days_left == 0 else "Due tomorrow" if days_left == 1 else f"Due in {days_left} days",
+                "color": "#ffb86c" if days_left <= 3 else "on_surface_variant",
+            })
+        except (ValueError, OverflowError):
+            messages.append("Enter a valid payment date as YYYY-MM-DD in Settings.")
+    else:
+        messages.append("Add a payment date in Settings.")
+    result["note"] = " ".join(messages) if messages else "The saved schedule estimates renewals. Payment status is unknown."
+    if not (charge or usd_charge or payment_date):
+        result["note"] = "Set a price and payment date in Settings to track renewals."
+    return result
+
+
+def usage_plan(main, now, stale, target=100):
+    """Spread a chosen usage target over the actual time left in the primary pool."""
+    target = number(target)
+    target = target if target is not None and 1 <= target <= 100 else 100
+    result = {
+        "available": False, "status": "unavailable", "checkpoints": [],
+        "other_limits": [], "target": target,
+        "message": "Waiting for an account usage window.",
+    }
+    if not main or not main.get("windows"):
+        return result
+    windows = main["windows"]
+    window = next(
+        (w for w in windows if w.get("minutes") == 10080),
+        max(windows, key=lambda w: w.get("minutes") or 0),
+    )
+    # Mark the featured window for the panel so each limit is shown once.
+    result["bucket_id"] = main.get("id")
+    result["window_index"] = next(i for i, w in enumerate(windows, 1) if w is window)
+    used = min(100.0, max(0.0, window["used"]))
+    reset = number(window.get("reset_at"))
+    remaining = round(100.0 - used, 1)
+    if window.get("minutes") == 10080:
+        allowance_name = "Weekly shared pool"
+    elif window.get("minutes") == 43200:
+        allowance_name = "Monthly allowance"
+    else:
+        allowance_name = window["label"] + " allowance"
+    result.update({
+        "available": True, "used": used, "remaining": remaining,
+        "fraction": used / 100.0, "reset_at": reset,
+        "reset_time": window.get("reset_time", clock(reset)),
+        "name": allowance_name,
+        "color": window.get("color", "primary"),
+        "additional_to_target": round(max(0.0, target - used), 1),
+    })
+    for other in windows:
+        if other is not window:
+            result["other_limits"].append(f"{other['label']} limit: {other['remaining']:g}% left · {other['countdown']}")
+    if reset is None:
+        result.update(status="unknown_reset", message="Reset time is not reported; a dated plan is unavailable.")
+        return result
+    seconds_left = reset - now
+    result["time_left"] = duration(seconds_left)
+    result["seconds_left"] = seconds_left
+    if seconds_left <= 0:
+        result.update(status="reset_due", message="Reset is due. Refresh to confirm the new allowance.")
+        return result
+    if stale:
+        result.update(status="stale", message="This is a saved snapshot. Refresh before relying on a usage plan.")
+        return result
+    blocked = main.get("disabled", False) or any(w["remaining"] <= 0 for w in windows)
+    if blocked:
+        result.update(status="blocked", message="Your included Grok pool is exhausted. Wait for reset or use prepaid extra credits.")
+        return result
+    if used >= target:
+        result.update(status="target_reached", message=f"Your {target:g}% target is reached; {remaining:g}% of this allowance remains.")
+        return result
+    if seconds_left < 60:
+        result.update(status="reset_soon", message="Less than a minute to reset. Check the fresh allowance before planning more work.")
+        return result
+    additional = target - used
+    result.update(
+        status="ready",
+        points_per_day=additional * 86400 / seconds_left,
+        pace_amount=additional * (3600 if seconds_left < 86400 else 86400) / seconds_left,
+        pace_unit="points/hour" if seconds_left < 86400 else "points/day",
+        message="The suggested pace uses the time left until reset.",
+    )
+    today = datetime.fromtimestamp(now).date()
+    next_day = today + timedelta(days=1)
+    # Local midnights use the host timezone, including daylight-saving changes.
+    for _ in range(7):
+        midnight = datetime.combine(next_day, datetime.min.time()).timestamp()
+        if midnight >= reset:
+            break
+        fraction = (midnight - now) / seconds_left
+        checkpoint_used = min(target, used + additional * fraction)
+        day = next_day - timedelta(days=1)
+        result["checkpoints"].append({
+            "at": midnight,
+            "label": "Tonight" if day == today else day.strftime("%a %d %b") + " night",
+            "used": checkpoint_used,
+            "remaining": 100.0 - checkpoint_used,
+        })
+        next_day += timedelta(days=1)
+    result["checkpoints"].append({"at": reset, "label": "By reset", "used": target, "remaining": 100.0 - target})
+    return result
+
+
+def resolve_plan(data, planner):
+    override = clean_tier_code((planner or {}).get("plan_tier") or "auto")
+    if override and override != "auto":
+        return override
+    return clean_tier_code((data or {}).get("plan") or "")
+
+
+def plan_display_name(plan_code):
+    if not plan_code:
+        return "Grok"
+    return PLAN_LABELS.get(plan_code, plan_code.replace("_", " ").title())
+
+
+def credit_overview(data, plan_code):
+    data = data or {}
+    prepaid = number(data.get("prepaid_balance_cents"))
+    on_demand = data.get("on_demand_enabled") is True
+    od_cap = number(data.get("on_demand_cap_cents"))
+    od_used = number(data.get("on_demand_used_cents"))
+    monthly_limit = number(data.get("monthly_limit_cents"))
+    included_used = number(data.get("included_used_cents"))
+    auto_topup = data.get("auto_topup") if isinstance(data.get("auto_topup"), dict) else None
+
+    if auto_topup is None:
+        auto_topup_label = "Not reported"
+        auto_topup_detail = ""
+    elif auto_topup.get("enabled"):
+        auto_topup_label = "On"
+        parts = []
+        if auto_topup.get("topup_amount_cents") is not None:
+            parts.append(f"+{format_usd_cents(auto_topup['topup_amount_cents'])}")
+        if auto_topup.get("min_threshold_cents") is not None:
+            parts.append(f"below {format_usd_cents(auto_topup['min_threshold_cents'])}")
+        if auto_topup.get("max_per_month_cents") is not None:
+            parts.append(f"max {format_usd_cents(auto_topup['max_per_month_cents'])}/mo")
+        auto_topup_detail = " · ".join(parts)
+    else:
+        auto_topup_label = "Off"
+        auto_topup_detail = ""
+
+    is_unified = data.get("is_unified_billing")
+    billing_mode = (
+        "Unified weekly pool" if is_unified is True
+        else "Monthly credit allowance" if is_unified is False and data
+        else "Not reported"
+    )
+    return {
+        "prepaid_balance": format_usd_cents(prepaid),
+        "prepaid_balance_cents": prepaid,
+        "on_demand_enabled": on_demand,
+        "on_demand_label": "On (overage billing enabled)" if on_demand else "Off (pauses at 100%)",
+        "on_demand_used": format_usd_cents(od_used) if od_used is not None else "",
+        "on_demand_cap": format_usd_cents(od_cap) if od_cap is not None and od_cap > 0 else "",
+        "included_used": format_usd_cents(included_used) if included_used is not None and not is_unified else "",
+        "monthly_limit": format_usd_cents(monthly_limit) if monthly_limit is not None and monthly_limit > 0 and not is_unified else "",
+        "auto_topup_label": auto_topup_label,
+        "auto_topup_detail": auto_topup_detail,
+        "billing_mode": billing_mode,
+        "active_model": data.get("active_model") or "Default",
+        "cli_version": data.get("cli_version") or "",
+        "plan_label": plan_display_name(plan_code),
+        "dashboard_uri": DEFAULT_DASHBOARD_URL,
+        "upgrade_uri": DEFAULT_UPGRADE_URL,
+        "guide_uri": DEFAULT_GUIDE_URL,
+    }
+
+
+def upcoming_events(buckets, billing):
+    events = []
+    seen_resets = set()
+    for b in buckets or []:
+        if b["id"] != "grok":
+            continue
+        for w in b.get("windows") or []:
+            reset = w.get("reset_at")
+            if reset is None or reset in seen_resets:
+                continue
+            seen_resets.add(reset)
+            if w.get("minutes") == 10080:
+                title = "Grok weekly pool resets"
+            elif w.get("minutes") == 43200:
+                title = "Grok monthly allowance resets"
+            else:
+                title = f"Grok {w['label']} window resets"
+            events.append({"at": reset, "title": title, "when": w["reset_time"]})
+    if billing.get("next_payment_date"):
+        day = date.fromisoformat(billing["next_payment_date"])
+        events.append({
+            "at": datetime.combine(day, datetime.min.time()).timestamp(),
+            "title": "Subscription renews",
+            "when": billing["next_payment"] + " · date only",
+        })
+    return sorted(events, key=lambda event: event["at"])
+
+
+def present(data, state, now=None, billing=None, exchange_rate=None, planner=None):
+    now = time.time() if now is None else now
+    billing, planner = billing or {}, planner or {}
+    state = state or {}
+    plan_code = resolve_plan(data, planner)
+    plan_source = (data or {}).get("plan_source", "account") if plan_code else "unknown"
+    if str(planner.get("plan_tier") or "auto").strip().lower() != "auto":
+        plan_source = "settings"
+    auth_required = state.get("auth_required") is True
+    default_text = "Grok · sign in" if auth_required else "Grok · unavailable"
+    default_tooltip = (
+        "Not signed in to Grok CLI.\nRun 'grok login' in a terminal, then right-click to refresh.\nClick: details & setup"
+        if auth_required
+        else "Waiting for Grok usage. Click for details."
+    )
+    result = {
+        "available": bool(data),
+        "auth_required": auth_required,
+        "refreshing": state.get("refreshing", False),
+        "buckets": [],
+        "product_usage": [],
+        "history": [],
+        "tokens": {},
+        "daily": [],
+        "plan": plan_code or "grok",
+        "plan_source": plan_source,
+        "plan_label": plan_display_name(plan_code),
+        "active_model": (data or {}).get("active_model") or "",
+        "source": "Unavailable",
+        "text": default_text,
+        "color": "#ffb86c",
+        "tooltip": default_tooltip,
+        "tooltip_rows": (
+            [
+                ["Grok", "Sign-in required"],
+                ["Setup", "Run 'grok login' in a terminal"],
+                ["Actions", "Click: setup · Right: refresh"],
+            ]
+            if auth_required
+            else [
+                ["Grok", plan_display_name(plan_code)],
+                ["Status", state.get("message", "Waiting for first usage snapshot")],
+                ["Actions", "Click: usage · Right: refresh"],
+            ]
+        ),
+        "bar": {
+            "available": False,
+            "stale": True,
+            "blocked": False,
+            "auth_required": auth_required,
+            "refreshing": state.get("refreshing", False),
+            "ring_fraction": 0.0,
+            "color": "#ffb86c",
+            "short_state": "sign in" if auth_required else "—",
+            "windows": [],
+        },
+        "status_message": state.get("message", "Waiting for first usage snapshot"),
+        "prepaid_balance": "Not reported",
+        "billing": subscription_details(billing, now, exchange_rate),
+        "usage_plan": usage_plan(None, now, True),
+        "credits_overview": credit_overview(data or {}, plan_code),
+    }
+    result["upcoming"] = upcoming_events([], result["billing"])
+    if not data:
+        return result
+
+    age = max(0, now - data.get("sampled_at", now))
+    source = {"native": "Grok account (CLI)"}.get(data.get("source"), "Cached snapshot")
+    stale = data.get("source") != "native" or age > 120 or state.get("ok") is False
+    result.update({
+        "plan": plan_code or "grok",
+        "plan_label": plan_display_name(plan_code),
+        "active_model": data.get("active_model") or "",
+        "source": source,
+        "stale": stale,
+        "age": duration(age),
+        "updated_at": clock(data.get("sampled_at")),
+        "product_usage": data.get("product_usage") or [],
+        "history": data.get("history") or [],
+        "tokens": data.get("tokens") or {},
+        "daily": data.get("daily") or [],
+        "prepaid_balance": result["credits_overview"]["prepaid_balance"],
+        "status_message": (
+            "Live account data" if not stale and not auth_required
+            else "Snapshot only — refresh pending" if state.get("refreshing")
+            else state.get("message", "Cached usage; current account state not verified")
+        ),
+    })
+
+    max_used = 0.0
+    blocked = data.get("account_blocked") is True
+    for row in sorted(data.get("buckets") or [], key=lambda b: (b["id"] != "grok", b["id"])):
+        item = dict(row)
+        item["title"] = row.get("name") or ("Grok Shared Pool" if row["id"] == "grok" else row["id"])
+        item["windows"] = []
+        for w in sorted(row.get("windows") or [], key=lambda w: w.get("minutes") or float("inf")):
+            used = min(100.0, max(0.0, w["used"]))
+            remaining = round(max(0.0, 100.0 - used), 1)
+            bar_remaining = 0 if remaining <= 0 else max(1, round(remaining))
+            if row["id"] == "grok":
+                max_used = max(max_used, used)
+            reset_at = w.get("reset_at")
+            due = reset_at is not None and reset_at <= now
+            bar_label = window_label(w.get("minutes"))
+            if w.get("minutes") in (7 * 1440, 30 * 1440) and reset_at is not None:
+                days_left = max(0, math.ceil((reset_at - now) / 86400))
+                bar_label = f"{days_left}d"
+            if reset_at is None:
+                countdown = "Reset not reported"
+                reset_time = "Not reported"
+            elif due:
+                countdown = "Reset due — awaiting server update"
+                reset_time = clock(reset_at)
+            else:
+                countdown = "Resets in " + duration(reset_at - now)
+                reset_time = clock(reset_at)
+            item["windows"].append(dict(
+                w,
+                used=used,
+                remaining=remaining,
+                bar_remaining=bar_remaining,
+                remaining_fraction=min(1.0, max(0.0, remaining / 100.0)),
+                compact_reset=compact_reset(reset_at, now),
+                fraction=min(1.0, used / 100.0),
+                label=window_label(w.get("minutes")),
+                bar_label=bar_label,
+                countdown=countdown,
+                reset_time=reset_time,
+                color="#ff5555" if used >= 95 or row.get("disabled") else "#ffb86c" if used >= 80 else "primary",
+            ))
+        if row["id"] == "grok":
+            blocked = blocked or row.get("disabled", False) or any(w["remaining"] <= 0 for w in item["windows"])
+        result["buckets"].append(item)
+
+    result["color"] = "#ff5555" if blocked or max_used >= 95 else "#ffb86c" if max_used >= 80 or stale or auth_required else "primary"
+    main = next((b for b in result["buckets"] if b["id"] == "grok"), next(iter(result["buckets"]), None))
+    main_stale = stale or auth_required or (main is not None and now - (main.get("sampled_at") or data.get("sampled_at", now)) > 120)
+    result["usage_plan"] = usage_plan(main, now, main_stale, planner.get("target", 100))
+    result["upcoming"] = upcoming_events(result["buckets"], result["billing"])
+
+    summary = " · ".join(f"{w['bar_label']} {w['bar_remaining']:d}%" for w in main["windows"]) if main else ""
+    result["text"] = "Grok" + (" ~" if stale or auth_required else "") + (" · " + summary + " left" if summary else " · details")
+    if blocked:
+        result["text"] += " !"
+
+    lines = [
+        "GROK USAGE · " + result["plan_label"],
+        "Percentages show quota remaining.",
+        "Days in the bar count down to reset, rounded up.",
+    ]
+    for b in result["buckets"]:
+        lines.append(b["title"] + ":")
+        for w in b["windows"]:
+            lines.append(f"  {w['label']}: {w['remaining']:g}% left · {w['used']:g}% used")
+            if w["reset_at"] is not None:
+                lines.append(f"  {w['countdown']} · {w['reset_time']}")
+            else:
+                lines.append(f"  {w['countdown']}")
+    if result["prepaid_balance"] != "Not reported":
+        od_state = "on-demand on" if result["credits_overview"]["on_demand_enabled"] else "on-demand off"
+        lines.append(f"Prepaid credits: {result['prepaid_balance']} ({od_state})")
+    lines += [
+        "Source: " + source + " · updated " + result["age"] + " ago",
+        result["status_message"],
+        "Click: all details · Right-click: refresh",
+    ]
+    result["tooltip"] = "\n".join(lines)
+    result["blocked"] = blocked
+    main_windows = main["windows"] if main else []
+    ring_fraction = min((w["remaining_fraction"] for w in main_windows), default=0.0)
+    if blocked:
+        ring_fraction = 0.0
+    result["bar"] = {
+        "available": True,
+        "stale": stale or auth_required,
+        "blocked": blocked,
+        "auth_required": auth_required,
+        "refreshing": state.get("refreshing", False),
+        "ring_fraction": ring_fraction,
+        "color": result["color"],
+        "short_state": "",
+        "windows": [
+            {
+                "label": w["label"],
+                "remaining": w["bar_remaining"],
+                "remaining_fraction": w["remaining_fraction"],
+                "reset": w["compact_reset"],
+                "color": w["color"],
+            }
+            for w in main_windows
+        ],
+    }
+    tooltip_rows = [["Grok", result["plan_label"]]]
+    for b in result["buckets"]:
+        for w in b["windows"]:
+            key = (
+                "Weekly pool" if b["id"] == "grok" and w.get("minutes") == 10080
+                else "Monthly pool" if b["id"] == "grok" and w.get("minutes") == 43200
+                else f"{b['title']}"
+            )
+            val = f"{w['remaining']:g}% left"
+            if w.get("reset_at") is not None:
+                val += f" · {w['countdown'].replace('Resets in ', '')}"
+            tooltip_rows.append([key, val])
+            if b["id"] == "grok" and w.get("reset_at") is not None:
+                tooltip_rows.append(["Resets", w["reset_time"]])
+    if result["prepaid_balance"] != "Not reported":
+        od_state = "on-demand on" if result["credits_overview"]["on_demand_enabled"] else "on-demand off"
+        tooltip_rows.append(["Prepaid credits", f"{result['prepaid_balance']} ({od_state})"])
+    if result["active_model"]:
+        tooltip_rows.append(["Active model", result["active_model"]])
+    tooltip_rows.append(["Status", ("Limit reached · " if blocked else "") + source + " (" + result["age"] + " ago)"])
+    tooltip_rows.append(["Actions", "Click: usage · Right: refresh · Scroll: style"])
+    result["tooltip_rows"] = tooltip_rows
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--refresh-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--force", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--with-exchange-rate", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--refresh", action="store_true", help="Request an asynchronous account refresh")
+    parser.add_argument("--no-refresh", action="store_true", help="Render the saved snapshot without starting a refresh")
+    parser.add_argument("--billing-amount-aud", default="", help="Recurring subscription charge in AUD, including tax")
+    parser.add_argument("--billing-amount-usd", default="", help="Recurring USD charge to estimate in AUD when no AUD amount is set")
+    parser.add_argument("--billing-date", default="", help="Known subscription payment date (YYYY-MM-DD)")
+    parser.add_argument("--billing-cycle", default="monthly", help="Subscription billing interval: monthly or yearly")
+    parser.add_argument("--usage-target-percent", default="100", help="Optional cumulative usage target by reset (1-100 percent)")
+    parser.add_argument("--plan-tier", default="auto", help="Override the displayed plan benefits or use auto")
+    args = parser.parse_args()
+    os.umask(0o077)
+    # Noctalia can invoke this helper directly, outside the portable CLI.
+    os.environ.pop("QUOTAGLOW_OPENROUTER_API_KEY", None)
+    os.environ.pop("QUOTAGLOW_ZAI_API_KEY", None)
+    if args.refresh_worker:
+        # Do not launch provider CLIs in a caller's project directory.
+        CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chdir(CACHE)
+        os.environ["PWD"] = str(CACHE)
+        os.environ.pop("OLDPWD", None)
+        os.environ["XDG_CACHE_HOME"] = str(CACHE_ROOT)
+        refresh_worker(args.force, args.with_exchange_rate)
+        return
+    data = load(SNAPSHOT)
+    if data and os.environ.get("QUOTAGLOW_LOCAL_STATS") != "1":
+        data.update(tokens={}, daily=[])
+    if not args.no_refresh:
+        schedule_refresh(args.refresh, bool(args.billing_amount_usd and not args.billing_amount_aud))
+    billing = {
+        "amount_aud": args.billing_amount_aud,
+        "amount_usd": args.billing_amount_usd,
+        "payment_date": args.billing_date,
+        "cycle": args.billing_cycle,
+    }
+    planner = {"target": args.usage_target_percent, "plan_tier": args.plan_tier}
+    print(json.dumps(present(data, load(STATE, {}), billing=billing, exchange_rate=load(EXCHANGE_RATE), planner=planner)))
+
+
+if __name__ == "__main__":
+    main()

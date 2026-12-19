@@ -1,0 +1,9 @@
+#custom-quotaglow {
+  padding: 0 9px;
+  font-weight: bold;
+  color: #a7d8b0;
+}
+#custom-quotaglow.low { color: #f3c180; }
+#custom-quotaglow.critical, #custom-quotaglow.blocked { color: #ef9289; }
+#custom-quotaglow.stale { color: #b39fcd; }
+#custom-quotaglow.unavailable { color: #9b9ca5; }

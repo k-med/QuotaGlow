@@ -1,0 +1,83 @@
+id = "k-med/codex-usage"
+name = "Codex Usage"
+version = "1.0.0"
+plugin_api = 55
+author = "k-med"
+description = "ChatGPT and Codex usage, plan benefits, credits, billing and activity."
+icon = "hexagon-3d"
+
+[[setting]]
+key = "bar_style"
+type = "select"
+label_key = "settings.bar_style.label"
+description_key = "settings.bar_style.description"
+default = "sleek"
+options = [
+  { value = "sleek", label_key = "settings.bar_style.sleek" },
+  { value = "minimal", label_key = "settings.bar_style.minimal" },
+  { value = "labeled", label_key = "settings.bar_style.labeled" },
+]
+
+[[setting]]
+key = "usage_target_percent"
+type = "int"
+label_key = "settings.usage_target_percent.label"
+description_key = "settings.usage_target_percent.description"
+default = 100
+min = 1
+max = 100
+step = 1
+
+[[setting]]
+key = "api_credit_status"
+type = "select"
+label_key = "settings.api_credit_status.label"
+description_key = "settings.api_credit_status.description"
+default = "unknown"
+options = [
+  { value = "unknown", label_key = "settings.api_credit_status.unknown" },
+  { value = "not_activated", label_key = "settings.api_credit_status.not_activated" },
+  { value = "active", label_key = "settings.api_credit_status.active" },
+]
+
+[[setting]]
+key = "billing_amount_usd"
+type = "string"
+label_key = "settings.billing_amount_usd.label"
+description_key = "settings.billing_amount_usd.description"
+default = ""
+
+[[setting]]
+key = "billing_amount_aud"
+type = "string"
+label_key = "settings.billing_amount_aud.label"
+description_key = "settings.billing_amount_aud.description"
+default = ""
+
+[[setting]]
+key = "billing_date"
+type = "string"
+label_key = "settings.billing_date.label"
+description_key = "settings.billing_date.description"
+default = ""
+
+[[setting]]
+key = "billing_cycle"
+type = "select"
+label_key = "settings.billing_cycle.label"
+default = "monthly"
+options = [
+  { value = "monthly", label_key = "settings.billing_cycle.monthly" },
+  { value = "yearly", label_key = "settings.billing_cycle.yearly" },
+]
+
+[[widget]]
+id = "usage"
+entry = "widget.luau"
+
+[[panel]]
+id = "details"
+entry = "panel.luau"
+width = 560
+height = 640
+placement = "attached"

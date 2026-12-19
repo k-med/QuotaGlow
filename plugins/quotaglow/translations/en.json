@@ -1,0 +1,14 @@
+{
+  "settings.provider.label": "Provider",
+  "settings.provider.description": "Choose the provider to display. Set up its data source with QuotaGlow before leaving demo mode.",
+  "settings.provider.codex": "Codex",
+  "settings.provider.google": "Google Antigravity",
+  "settings.provider.grok": "Grok",
+  "settings.provider.claude": "Claude Code",
+  "settings.provider.zai": "Z.ai",
+  "settings.provider.openrouter": "OpenRouter",
+  "settings.provider.copilot": "GitHub Copilot",
+  "settings.provider.custom": "Custom",
+  "settings.demo.label": "Demo mode",
+  "settings.demo.description": "Show sample readings without accessing an account. Turn off to read the selected provider."
+}

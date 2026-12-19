@@ -1,0 +1,42 @@
+id = "k-med/quotaglow"
+name = "QuotaGlow"
+version = "1.0.0"
+plugin_api = 55
+author = "k-med"
+description = "Track a provider's remaining AI quota, reset windows and availability."
+icon = "chart-donut"
+
+[[setting]]
+key = "provider"
+type = "select"
+label_key = "settings.provider.label"
+description_key = "settings.provider.description"
+default = "codex"
+options = [
+  { value = "codex", label_key = "settings.provider.codex" },
+  { value = "google", label_key = "settings.provider.google" },
+  { value = "grok", label_key = "settings.provider.grok" },
+  { value = "claude", label_key = "settings.provider.claude" },
+  { value = "zai", label_key = "settings.provider.zai" },
+  { value = "openrouter", label_key = "settings.provider.openrouter" },
+  { value = "copilot", label_key = "settings.provider.copilot" },
+  { value = "custom", label_key = "settings.provider.custom" },
+]
+
+[[setting]]
+key = "demo"
+type = "bool"
+label_key = "settings.demo.label"
+description_key = "settings.demo.description"
+default = true
+
+[[widget]]
+id = "usage"
+entry = "widget.luau"
+
+[[panel]]
+id = "details"
+entry = "panel.luau"
+width = 420
+height = 420
+placement = "attached"

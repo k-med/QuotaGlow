@@ -1,0 +1,12 @@
+(defpoll qg_codex :interval "30s"
+  "~/.local/bin/quotaglow show codex --format eww")
+
+(defwidget quotaglow []
+  (eventbox
+    :timeout "30s"
+    :class "quotaglow ${qg_codex.class}"
+    :tooltip {qg_codex.tooltip}
+    :onclick "~/.local/bin/quotaglow show codex --notify"
+    :onrightclick "~/.local/bin/quotaglow show codex --refresh && eww poll qg_codex"
+    :onscroll "case '{}' in up) ~/.local/bin/quotaglow cycle codex ;; down) ~/.local/bin/quotaglow cycle codex --reverse ;; esac; eww poll qg_codex"
+    (label :text {qg_codex.text})))

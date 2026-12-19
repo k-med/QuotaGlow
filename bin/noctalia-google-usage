@@ -1,0 +1,1061 @@
+#!/usr/bin/env -S python3 -IB
+"""Read-only Google Antigravity usage collector and Noctalia presentation adapter."""
+
+import argparse
+import calendar
+import fcntl
+import hashlib
+import itertools
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from collections import defaultdict
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+HOME = Path.home()
+AGY_CLI_HOME = Path(os.environ.get("ANTIGRAVITY_CLI_HOME", HOME / ".gemini/antigravity-cli"))
+AGY_APP_HOME = HOME / ".gemini/antigravity"
+CACHE_ROOT = Path(os.environ.get("XDG_CACHE_HOME", ""))
+if not CACHE_ROOT.is_absolute():
+    CACHE_ROOT = HOME / ".cache"
+CACHE = CACHE_ROOT / "quotaglow" / "google"
+SNAPSHOT = CACHE / "snapshot.json"
+STATE = CACHE / "refresh.json"
+TOKEN_INDEX = CACHE / "token-index.json"
+EXCHANGE_RATE = CACHE / "usd-aud.json"
+EXCHANGE_RATE_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"
+DEFAULT_CREDITS_URL = "https://one.google.com/ai/credits"
+DEFAULT_UPGRADE_URL = "https://antigravity.google/g1-upgrade"
+INTERVAL = 60
+MIN_VALID_RESET_TS = 86400  # Guard against 1970-01-01T00:00:00Z unset sentinels.
+
+PLAN_LABELS = {
+    "ai_ultra_20x": "Google AI Ultra 20×",
+    "ai_ultra_5x": "Google AI Ultra 5×",
+    "free": "Free",
+    "ai_plus": "Google AI Plus",
+    "ai_pro": "Google AI Pro",
+    "ai_ultra": "Google AI Ultra",
+    "enterprise": "Gemini Enterprise",
+    "payg": "Pay As You Go",
+    "pro": "Google AI Pro",
+    "ultra": "Google AI Ultra",
+}
+
+
+def number(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def label(value, default="", limit=128):
+    text = str(value or "").strip()[:limit]
+    if "://" in text or text.startswith("/"):
+        return default
+    return text if text and re.fullmatch(r"[A-Za-z0-9 _./()+:,&-]*", text) else default
+
+
+def parse_iso_timestamp(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.strip()).timestamp()
+        return stamp if math.isfinite(stamp) and stamp > MIN_VALID_RESET_TS else None
+    except ValueError:
+        return None
+
+
+def parse_window_minutes(window_name, bucket_id=""):
+    raw = str(window_name or "").strip().lower()
+    if raw in ("weekly", "week", "7d"):
+        return 10080.0
+    if raw in ("5h", "five_hour", "five-hour", "5hr"):
+        return 300.0
+    if raw in ("daily", "day", "24h", "1d"):
+        return 1440.0
+    if raw in ("monthly", "month", "30d"):
+        return 43200.0
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([mhd])", raw)
+    if match:
+        qty = float(match.group(1))
+        unit = match.group(2)
+        return qty * (1.0 if unit == "m" else 60.0 if unit == "h" else 1440.0)
+    ident = str(bucket_id or "").lower()
+    if "weekly" in ident or "7d" in ident:
+        return 10080.0
+    if "5h" in ident:
+        return 300.0
+    return None
+
+
+def load(path, default=None):
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else default
+    except (OSError, ValueError):
+        return default
+
+
+def save(path, data):
+    CACHE.mkdir(parents=True, mode=0o700, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=CACHE, delete=False) as handle:
+            temporary = Path(handle.name)
+            json.dump(data, handle)
+        os.replace(temporary, path)
+    finally:
+        if temporary:
+            temporary.unlink(missing_ok=True)
+
+
+def agy_executable():
+    local = HOME / ".local/bin/agy"
+    if local.exists():
+        return str(local)
+    return shutil.which("agy") or "agy"
+
+
+def check_command(executable):
+    """Fail closed if this CLI could treat a subcommand as a prompt."""
+    result = subprocess.run(
+        [executable, "--help"], stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10, check=False,
+    )
+    if not re.search(r"(?m)^\s*usage\s+", result.stdout):
+        raise RuntimeError("CLI lacks the required usage subcommand")
+
+
+def run_agy_usage(timeout=35):
+    executable = agy_executable()
+    check_command(executable)
+    command = [executable, "usage", "--json"]
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, _ = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=3)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+        raise TimeoutError("Antigravity usage request timed out") from None
+    if process.returncode != 0:
+        raise RuntimeError("Antigravity usage command failed")
+    raw = json.loads(stdout)
+    if not isinstance(raw, dict) or raw.get("status", "SUCCESS") != "SUCCESS":
+        raise RuntimeError("Antigravity usage returned an error")
+    return raw
+
+
+def read_cli_settings():
+    """Read safe, non-secret preferences from ~/.gemini/antigravity-cli/settings.json."""
+    if os.environ.get("QUOTAGLOW_LOCAL_STATS") != "1":
+        return {}
+    settings = load(AGY_CLI_HOME / "settings.json", {}) or {}
+    return {
+        "active_model": label(settings.get("model"), ""),
+        "use_g1_credits": settings.get("useG1Credits") is True,
+        "model_provider": label(settings.get("modelProvider"), ""),
+    }
+
+
+def group_id(group_name, buckets):
+    for row in buckets:
+        ident = str(row.get("id") or "").lower()
+        if ident.startswith("gemini"):
+            return "gemini"
+        if ident.startswith("3p"):
+            return "3p"
+    lowered = str(group_name or "").lower()
+    if "gemini" in lowered:
+        return "gemini"
+    if "claude" in lowered or "gpt" in lowered:
+        return "3p"
+    slug = re.sub(r"[^a-z0-9]+", "-", lowered).strip("-")
+    return slug or "google"
+
+
+def clean_model_list(description):
+    text = str(description or "").strip()
+    prefix = "Models within this group:"
+    if text.startswith(prefix):
+        text = text[len(prefix):].strip()
+    return text[:220]
+
+
+def normalize_window(raw):
+    if not isinstance(raw, dict):
+        return None
+    rem_frac = number(raw.get("remaining_fraction"))
+    if rem_frac is None:
+        used_pct = number(raw.get("usedPercent", raw.get("used_percent")))
+        if used_pct is None:
+            return None
+        rem_frac = max(0.0, min(1.0, (100.0 - used_pct) / 100.0))
+    rem_frac = max(0.0, min(1.0, rem_frac))
+    used_exact = (1.0 - rem_frac) * 100.0
+    used = round(used_exact, 1)
+    if rem_frac > 0.0 and used >= 100.0:
+        used = 99.9
+    if rem_frac == 0.0:
+        used = 100.0
+    if rem_frac == 1.0:
+        used = 0.0
+    return {
+        "id": label(raw.get("id"), ""),
+        "used": used,
+        "remaining_fraction": rem_frac,
+        "minutes": parse_window_minutes(raw.get("window"), raw.get("id", "")),
+        "reset_at": parse_iso_timestamp(raw.get("reset_time")),
+        "disabled": raw.get("disabled") is True,
+    }
+
+
+def account_plan(*payloads):
+    """Use only explicit, recognised membership names from the CLI."""
+    aliases = {"pro": "ai_pro", "plus": "ai_plus", "ultra": "ai_ultra",
+               "ultra_5x": "ai_ultra_5x", "ultra_20x": "ai_ultra_20x"}
+    for payload in payloads:
+        raw = payload.get("plan_tier") or payload.get("planTier")
+        key = re.sub(r"[^a-z0-9]+", "_", str(raw or "").lower().replace("×", "x")).strip("_")
+        key = key.removeprefix("google_")
+        key = aliases.get(key, key)
+        if key in PLAN_LABELS:
+            return key
+    return ""
+
+
+def infer_plan(groups, model_provider=""):
+    if model_provider == "gemini":
+        return "payg"
+    if any(w.get("minutes") == 300 for g in groups for w in g.get("windows") or []):
+        return "pro_or_ultra"
+    return ""
+
+
+def normalize_usage(usage_raw, credits_raw=None, cli_settings=None, tokens=None, daily=None, sampled_at=None):
+    """Allowlist numerical quota fields and non-secret metadata only."""
+    now = time.time() if sampled_at is None else sampled_at
+    cli_settings = cli_settings or {}
+    cmd_data = ((usage_raw or {}).get("command") or {}).get("data") or {}
+    raw_groups = cmd_data.get("groups") or []
+    buckets = []
+    for raw_group in raw_groups:
+        if not isinstance(raw_group, dict):
+            continue
+        raw_buckets = [b for b in (raw_group.get("buckets") or []) if isinstance(b, dict)]
+        gid = group_id(raw_group.get("name"), raw_buckets)
+        windows = [w for w in (normalize_window(b) for b in raw_buckets) if w is not None]
+        disabled = any(w.get("disabled") for w in windows)
+        buckets.append({
+            "id": gid,
+            "name": label(raw_group.get("name"), "Gemini Models" if gid == "gemini" else gid),
+            "model": clean_model_list(raw_group.get("description")),
+            "windows": windows,
+            "disabled": disabled,
+            "sampled_at": now,
+        })
+    credits_data = ((credits_raw or {}).get("command") or {}).get("data") or {}
+    reported_plan = account_plan(cmd_data, credits_data)
+    remaining_credits = number(credits_data.get("remaining_credits"))
+    return {
+        "source": "native",
+        "sampled_at": now,
+        "plan_source": "account" if reported_plan else "inferred",
+        "plan": reported_plan or infer_plan(buckets, cli_settings.get("model_provider", "")),
+        "active_model": label(cli_settings.get("active_model"), ""),
+        "use_g1_credits": cli_settings.get("use_g1_credits"),
+        "model_provider": label(cli_settings.get("model_provider"), ""),
+        "buckets": buckets,
+        "ai_credits": remaining_credits,
+        "tokens": tokens or {},
+        "daily": daily or [],
+    }
+
+
+def scan_transcript_file(path):
+    """Extract only numerical token counts and local dates from a transcript."""
+    daily = defaultdict(int)
+    total_tokens = 0
+    cache_read_tokens = 0
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as handle:
+            for line in handle:
+                if "tokens" not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                inp = number(row.get("input_tokens"))
+                out = number(row.get("output_tokens"))
+                cache = number(row.get("cache_read_tokens"))
+                if inp is None and out is None and cache is None:
+                    continue
+                step_total = int(max(0, inp or 0)) + int(max(0, out or 0))
+                total_tokens += step_total
+                if cache is not None and cache > 0:
+                    cache_read_tokens += int(cache)
+                stamp = parse_iso_timestamp(row.get("created_at"))
+                if stamp is not None and step_total > 0:
+                    day = datetime.fromtimestamp(stamp).astimezone().date().isoformat()
+                    daily[day] += step_total
+    except OSError:
+        return None
+    return {
+        "total_tokens": total_tokens,
+        "cache_read_tokens": cache_read_tokens,
+        "daily": dict(daily),
+    }
+
+
+def compute_streaks(active_dates, today):
+    if not active_dates:
+        return 0, 0
+    ordered = sorted(active_dates)
+    longest = 1
+    run = 1
+    for prev, curr in itertools.pairwise(ordered):
+        if (curr - prev).days == 1:
+            run += 1
+            longest = max(longest, run)
+        else:
+            run = 1
+    current = 0
+    cursor = today if today in active_dates else (today - timedelta(days=1))
+    while cursor in active_dates:
+        current += 1
+        cursor -= timedelta(days=1)
+    return current, longest
+
+
+def collect_local_tokens(now=None, roots=None):
+    """Aggregate numerical token totals from local Antigravity transcripts with mtime caching."""
+    if os.environ.get("QUOTAGLOW_LOCAL_STATS") != "1":
+        return {}, []
+    now = time.time() if now is None else now
+    roots = roots if roots is not None else [AGY_CLI_HOME / "brain", AGY_APP_HOME / "brain"]
+    index = load(TOKEN_INDEX, {}) or {}
+    files_cache = index.get("files") if isinstance(index.get("files"), dict) else {}
+    new_files_cache = {}
+    daily_totals = defaultdict(int)
+    lifetime_tokens = 0
+    cache_read_tokens = 0
+    changed = False
+
+    seen_paths = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for path in root.glob("*/.system_generated/logs/transcript.jsonl"):
+            key = hashlib.sha256(os.fsencode(path)).hexdigest()
+            if key in seen_paths:
+                continue
+            seen_paths.add(key)
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            cached = files_cache.get(key)
+            if (isinstance(cached, dict)
+                    and cached.get("mtime_ns") == st.st_mtime_ns
+                    and cached.get("size") == st.st_size
+                    and isinstance(cached.get("daily"), dict)):
+                entry = cached
+            else:
+                scanned = scan_transcript_file(path)
+                if scanned is None:
+                    continue
+                entry = {
+                    "mtime_ns": st.st_mtime_ns,
+                    "size": st.st_size,
+                    "total_tokens": scanned["total_tokens"],
+                    "cache_read_tokens": scanned["cache_read_tokens"],
+                    "daily": scanned["daily"],
+                }
+                changed = True
+            new_files_cache[key] = entry
+            lifetime_tokens += int(entry.get("total_tokens") or 0)
+            cache_read_tokens += int(entry.get("cache_read_tokens") or 0)
+            for day, count in (entry.get("daily") or {}).items():
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(day)) and isinstance(count, (int, float)):
+                    daily_totals[day] += int(count)
+
+    if changed or len(new_files_cache) != len(files_cache):
+        save(TOKEN_INDEX, {"files": new_files_cache})
+
+    if not daily_totals and lifetime_tokens == 0:
+        return {}, []
+
+    active_dates = set()
+    for day, count in daily_totals.items():
+        if count > 0:
+            try:
+                active_dates.add(date.fromisoformat(day))
+            except ValueError:
+                pass
+    today = datetime.fromtimestamp(now).astimezone().date()
+    current_streak, longest_streak = compute_streaks(active_dates, today)
+    peak_daily = max(daily_totals.values(), default=0)
+    daily_list = [
+        {"date": day, "tokens": float(tokens)}
+        for day, tokens in sorted(daily_totals.items())
+    ][-90:]
+    tokens_summary = {
+        "lifetimeTokens": float(lifetime_tokens),
+        "cacheReadTokens": float(cache_read_tokens),
+        "peakDailyTokens": float(peak_daily),
+        "currentStreakDays": float(current_streak),
+        "longestStreakDays": float(longest_streak),
+    }
+    return tokens_summary, daily_list
+
+
+def native_snapshot():
+    usage_raw = run_agy_usage()
+    # CLI versions can return the command envelope, a data object, or just the groups.
+    data = (usage_raw.get("command") or {}).get("data") or usage_raw.get("data") or usage_raw
+    envelope = {"command": {"data": data}}
+    cli_settings = read_cli_settings()
+    tokens, daily = collect_local_tokens()
+    result = normalize_usage(envelope, envelope, cli_settings, tokens, daily)
+    if not result["buckets"]:
+        raise RuntimeError("No Antigravity quotas reported")
+    return result
+
+
+def normalize_exchange_rate(raw, now):
+    if not isinstance(raw, dict) or raw.get("base") != "USD" or raw.get("quote") != "AUD":
+        return None
+    rate = number(raw.get("rate"))
+    try:
+        published = date.fromisoformat(str(raw.get("date", "")))
+    except ValueError:
+        return None
+    if rate is None or rate <= 0 or published > datetime.fromtimestamp(now, UTC).date():
+        return None
+    return {"base": "USD", "quote": "AUD", "rate": rate, "date": published.isoformat()}
+
+
+def ecb_exchange_rate(payload, now):
+    root = ET.fromstring(payload)
+    for observation in root.iter():
+        if "time" not in observation.attrib:
+            continue
+        rates = {row.get("currency"): number(row.get("rate")) for row in observation}
+        usd, aud = rates.get("USD"), rates.get("AUD")
+        if usd is None or aud is None or usd <= 0 or aud <= 0:
+            continue
+        result = normalize_exchange_rate(
+            {"base": "USD", "quote": "AUD", "rate": aud / usd, "date": observation.get("time")},
+            now,
+        )
+        if result:
+            return result
+    raise ValueError("No valid USD/AUD exchange rate reported")
+
+
+def refresh_exchange_rate():
+    """Refresh public reference rates daily; retain the last rate on failure."""
+    now = time.time()
+    cached = load(EXCHANGE_RATE, {})
+    age = now - (number(cached.get("retrieved_at")) or 0)
+    retry_age = now - (number(cached.get("attempted_at")) or 0)
+    if normalize_exchange_rate(cached, now) and 0 <= age < 86400:
+        return
+    if 0 <= retry_age < 3600:
+        return
+    cached["attempted_at"] = now
+    save(EXCHANGE_RATE, cached)
+    try:
+        request = Request(EXCHANGE_RATE_URL, headers={"User-Agent": "Noctalia-Google-Usage/1.0"})
+        with urlopen(request, timeout=8) as response:
+            payload = response.read(65537)
+        if len(payload) > 65536:
+            raise ValueError("Exchange-rate response too large")
+        result = ecb_exchange_rate(payload, now)
+        result.update({"retrieved_at": now, "attempted_at": now})
+        save(EXCHANGE_RATE, result)
+    except (OSError, ValueError, ET.ParseError):
+        pass
+
+
+def refresh_worker(force=False, with_exchange_rate=False):
+    CACHE.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with (CACHE / "refresh.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        state = load(STATE, {})
+        now = time.time()
+        if now - state.get("attempted_at", 0) < (10 if force else INTERVAL):
+            return
+        save(STATE, {"attempted_at": now, "refreshing": True})
+        try:
+            data = native_snapshot()
+            save(SNAPSHOT, data)
+            save(STATE, {"attempted_at": now, "refreshing": False, "ok": True})
+        except (OSError, RuntimeError, TimeoutError, ValueError, TypeError, AttributeError, OverflowError, subprocess.SubprocessError):
+            save(
+                STATE,
+                {
+                    "attempted_at": now,
+                    "refreshing": False,
+                    "ok": False,
+                    "message": "Live account refresh unavailable. Open Antigravity (agy) and check sign-in or connectivity.",
+                },
+            )
+        if with_exchange_rate:
+            refresh_exchange_rate()
+
+
+def schedule_refresh(force=False, with_exchange_rate=False):
+    state = load(STATE, {})
+    if time.time() - state.get("attempted_at", 0) >= (10 if force else INTERVAL):
+        command = [sys.executable, "-IB", str(Path(__file__).resolve()), "--refresh-worker"]
+        if force:
+            command.append("--force")
+        if with_exchange_rate:
+            command.append("--with-exchange-rate")
+        subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
+def duration(seconds):
+    if seconds is None:
+        return "Not reported"
+    seconds = max(0, int(seconds))
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    return f"{days}d {hours}h" if days else f"{hours}h {minutes}m" if hours else f"{minutes}m" if minutes else "<1m"
+
+
+def compact_reset(reset_at, now):
+    if reset_at is None:
+        return ""
+    seconds = reset_at - now
+    if seconds <= 0:
+        return "now"
+    if seconds < 3600:
+        return f"{max(1, int(seconds // 60))}m"
+    if seconds < 86400:
+        return f"{max(1, round(seconds / 3600))}h"
+    return f"{max(1, round(seconds / 86400))}d"
+
+
+def window_label(minutes):
+    if not minutes:
+        return "Quota"
+    if minutes % 1440 == 0:
+        return f"{minutes / 1440:g}d"
+    if minutes % 60 == 0:
+        return f"{minutes / 60:g}h"
+    return f"{minutes:g}m"
+
+
+def clock(stamp):
+    if stamp is None:
+        return "Not reported"
+    try:
+        return datetime.fromtimestamp(stamp).astimezone().strftime("%a %d %b · %H:%M %Z")
+    except (ValueError, OSError, OverflowError):
+        return "Not reported"
+
+
+def subscription_details(settings, now, exchange_rate=None):
+    """Show a user-supplied billing schedule, independently of quota resets."""
+    result = {
+        "cost": "Not set", "next_payment": "Not set", "countdown": "",
+        "days_until_payment": None, "color": "on_surface_variant",
+        "original_cost": "", "exchange_rate_note": "", "estimated": False,
+    }
+    messages = []
+    charge = str(settings.get("amount_aud") or "").strip()
+    usd_charge = str(settings.get("amount_usd") or "").strip()
+    payment_date = str(settings.get("payment_date") or "").strip()
+    cycle = settings.get("cycle", "monthly")
+    interval = {"monthly": 1, "yearly": 12}.get(cycle)
+    if interval is None:
+        result["note"] = "Choose monthly or yearly in Settings."
+        return result
+    period = "month" if cycle == "monthly" else "year"
+    valid_usd = re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,2})?", usd_charge)
+    if valid_usd:
+        result["original_cost"] = f"US${Decimal(usd_charge):,.2f} / {period}"
+    if charge:
+        if re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,2})?", charge):
+            result["cost"] = f"A${Decimal(charge):,.2f} / {period}"
+        else:
+            messages.append("Enter a valid AUD amount with up to two decimal places.")
+    elif usd_charge:
+        if valid_usd:
+            fx = normalize_exchange_rate(exchange_rate, now)
+            result["estimated"] = True
+            if fx:
+                converted = Decimal(usd_charge) * Decimal(str(fx["rate"]))
+                result["cost"] = f"≈ A${converted:,.2f} / {period}"
+                published = date.fromisoformat(fx["date"])
+                old = (datetime.fromtimestamp(now, UTC).date() - published).days > 7
+                result["exchange_rate_note"] = ("Cached " if old else "") + f"ECB rate · {published:%d %b %Y}: US$1 = A${fx['rate']:.4f}"
+                messages.append("AUD estimate; exchange rates, taxes and bank fees may change the final charge.")
+            else:
+                result["cost"] = "Rate unavailable"
+                messages.append("The AUD estimate will appear when an exchange rate is available.")
+        else:
+            messages.append("Enter a valid USD amount with up to two decimal places.")
+    else:
+        messages.append("Add your subscription cost in Settings.")
+    if payment_date:
+        try:
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", payment_date):
+                raise ValueError("Expected YYYY-MM-DD")
+            anchor = date.fromisoformat(payment_date)
+            today = datetime.fromtimestamp(now).astimezone().date()
+            next_payment = anchor
+            if anchor < today:
+                months = (today.year - anchor.year) * 12 + today.month - anchor.month
+                first_offset = months // interval * interval
+                for offset in (first_offset, first_offset + interval):
+                    year, month = divmod(anchor.year * 12 + anchor.month - 1 + offset, 12)
+                    month += 1
+                    day = min(anchor.day, calendar.monthrange(year, month)[1])
+                    next_payment = date(year, month, day)
+                    if next_payment >= today:
+                        break
+            days_left = (next_payment - today).days
+            result.update({
+                "next_payment": next_payment.strftime("%a %d %b %Y"),
+                "next_payment_date": next_payment.isoformat(),
+                "days_until_payment": days_left,
+                "countdown": "Due today" if days_left == 0 else "Due tomorrow" if days_left == 1 else f"Due in {days_left} days",
+                "color": "#ffb86c" if days_left <= 3 else "on_surface_variant",
+            })
+        except (ValueError, OverflowError):
+            messages.append("Enter a valid payment date as YYYY-MM-DD in Settings.")
+    else:
+        messages.append("Add a payment date in Settings.")
+    result["note"] = " ".join(messages) if messages else "The saved schedule estimates renewals. Payment status is unknown."
+    if not (charge or usd_charge or payment_date):
+        result["note"] = "Set a price and payment date in Settings to track renewals."
+    return result
+
+
+def usage_plan(main, now, stale, target=100):
+    """Spread a chosen usage target over the actual time left in the primary weekly window."""
+    target = number(target)
+    target = target if target is not None and 1 <= target <= 100 else 100
+    result = {
+        "available": False, "status": "unavailable", "checkpoints": [],
+        "other_limits": [], "target": target,
+        "message": "Waiting for an account usage window.",
+    }
+    if not main or not main.get("windows"):
+        return result
+    windows = main["windows"]
+    window = next(
+        (w for w in windows if w.get("minutes") == 10080),
+        max(windows, key=lambda w: w.get("minutes") or 0),
+    )
+    # Mark the featured window for the panel so each limit is shown once.
+    result["bucket_id"] = main.get("id")
+    result["window_index"] = next(i for i, w in enumerate(windows, 1) if w is window)
+    used = min(100.0, max(0.0, window["used"]))
+    reset = number(window.get("reset_at"))
+    remaining = round(100.0 - used, 1)
+    result.update({
+        "available": True, "used": used, "remaining": remaining,
+        "fraction": used / 100.0, "reset_at": reset,
+        "reset_time": window.get("reset_time", clock(reset)),
+        "name": "Weekly allowance" if window.get("minutes") == 10080 else window["label"] + " allowance",
+        "color": window.get("color", "primary"),
+        "additional_to_target": round(max(0.0, target - used), 1),
+    })
+    for other in windows:
+        if other is not window:
+            result["other_limits"].append(f"{other['label']} limit: {other['remaining']:g}% left · {other['countdown']}")
+    if reset is None:
+        if used == 0:
+            result.update(status="unused", message="Weekly window has not started yet; reset timer begins on first use.")
+        else:
+            result.update(status="unknown_reset", message="Reset time is not reported; a dated plan is unavailable.")
+        return result
+    seconds_left = reset - now
+    result["time_left"] = duration(seconds_left)
+    result["seconds_left"] = seconds_left
+    if seconds_left <= 0:
+        result.update(status="reset_due", message="Reset is due. Refresh to confirm the new allowance.")
+        return result
+    if stale:
+        result.update(status="stale", message="This is a saved snapshot. Refresh before relying on a usage plan.")
+        return result
+    blocked = main.get("disabled", False) or any(w["remaining"] <= 0 for w in windows)
+    if blocked:
+        result.update(status="blocked", message="A Gemini quota limit is reached. Check the reset times or AI credit overages.")
+        return result
+    if used >= target:
+        result.update(status="target_reached", message=f"Your {target:g}% target is reached; {remaining:g}% of this allowance remains.")
+        return result
+    if seconds_left < 60:
+        result.update(status="reset_soon", message="Less than a minute to reset. Check the fresh allowance before planning more work.")
+        return result
+    additional = target - used
+    result.update(
+        status="ready",
+        points_per_day=additional * 86400 / seconds_left,
+        pace_amount=additional * (3600 if seconds_left < 86400 else 86400) / seconds_left,
+        pace_unit="points/hour" if seconds_left < 86400 else "points/day",
+        message="The suggested pace uses the time left until reset.",
+    )
+    today = datetime.fromtimestamp(now).date()
+    next_day = today + timedelta(days=1)
+    # Local midnights use the host timezone, including daylight-saving changes.
+    for _ in range(7):
+        midnight = datetime.combine(next_day, datetime.min.time()).timestamp()
+        if midnight >= reset:
+            break
+        fraction = (midnight - now) / seconds_left
+        checkpoint_used = min(target, used + additional * fraction)
+        day = next_day - timedelta(days=1)
+        result["checkpoints"].append({
+            "at": midnight,
+            "label": "Tonight" if day == today else day.strftime("%a %d %b") + " night",
+            "used": checkpoint_used,
+            "remaining": 100.0 - checkpoint_used,
+        })
+        next_day += timedelta(days=1)
+    result["checkpoints"].append({"at": reset, "label": "By reset", "used": target, "remaining": 100.0 - target})
+    return result
+
+
+def resolve_plan(data, planner):
+    override = str((planner or {}).get("plan_tier") or "auto").strip().lower()
+    if override and override != "auto":
+        return override
+    return (data or {}).get("plan") or ""
+
+
+def plan_display_name(plan_code):
+    if not plan_code:
+        return "Google AI"
+    if plan_code == "pro_or_ultra":
+        return "Google AI (Pro / Ultra)"
+    return PLAN_LABELS.get(plan_code, plan_code.replace("_", " ").title())
+
+
+def credit_overview(data, plan_code):
+    credits_val = number((data or {}).get("ai_credits"))
+    overages_on = (data or {}).get("use_g1_credits")
+    provider = (data or {}).get("model_provider") or ""
+    provider_label = "Gemini API key" if provider == "gemini" else "Antigravity"
+    return {
+        "ai_credits": f"{credits_val:g}" if credits_val is not None else "Not reported",
+        "ai_credits_num": credits_val,
+        "overages_enabled": overages_on,
+        "overages_label": "On (automatic fallback)" if overages_on else "Off (wait for reset)" if overages_on is False else "Not reported",
+        "upgrade_uri": DEFAULT_UPGRADE_URL,
+        "credits_uri": DEFAULT_CREDITS_URL,
+        "active_model": (data or {}).get("active_model") or "Default",
+        "provider_label": provider_label,
+        "plan_label": plan_display_name(plan_code),
+    }
+
+
+def upcoming_events(buckets, billing, now):
+    events = []
+    for b in buckets or []:
+        prefix = "Gemini" if b["id"] == "gemini" else b["title"]
+        for w in b.get("windows") or []:
+            reset = w.get("reset_at")
+            if reset is None:
+                continue
+            if b["id"] != "gemini" and w.get("used", 0) == 0:
+                continue
+            win_title = "weekly window resets" if w.get("minutes") == 10080 else f"{w['label']} window resets"
+            events.append({"at": reset, "title": f"{prefix} {win_title}", "when": w["reset_time"]})
+    if billing.get("next_payment_date"):
+        day = date.fromisoformat(billing["next_payment_date"])
+        events.append({
+            "at": datetime.combine(day, datetime.min.time()).timestamp(),
+            "title": "Subscription renews",
+            "when": billing["next_payment"] + " · date only",
+        })
+    return sorted(events, key=lambda event: event["at"])
+
+
+def present(data, state, now=None, billing=None, exchange_rate=None, planner=None):
+    now = time.time() if now is None else now
+    billing, planner = billing or {}, planner or {}
+    plan_code = resolve_plan(data, planner)
+    plan_source = (data or {}).get("plan_source", "inferred") if plan_code else "unknown"
+    if str(planner.get("plan_tier") or "auto").strip().lower() != "auto":
+        plan_source = "settings"
+    result = {
+        "available": bool(data),
+        "refreshing": state.get("refreshing", False),
+        "buckets": [],
+        "tokens": {},
+        "daily": [],
+        "plan": plan_code or "google_ai",
+        "plan_source": plan_source,
+        "plan_label": plan_display_name(plan_code),
+        "active_model": (data or {}).get("active_model") or "",
+        "source": "Unavailable",
+        "text": "Google · unavailable",
+        "color": "#ffb86c",
+        "tooltip": "Waiting for Google Antigravity usage. Click for details.",
+        "tooltip_rows": [
+            ["Google Antigravity", plan_display_name(plan_code)],
+            ["Status", state.get("message", "Waiting for first usage snapshot")],
+            ["Actions", "Click: usage · Right: refresh"],
+        ],
+        "bar": {
+            "available": False,
+            "stale": True,
+            "blocked": False,
+            "refreshing": state.get("refreshing", False),
+            "ring_fraction": 0.0,
+            "color": "#ffb86c",
+            "short_state": "—",
+            "windows": [],
+        },
+        "status_message": state.get("message", "Waiting for first usage snapshot"),
+        "ai_credits": "Not reported",
+        "billing": subscription_details(billing, now, exchange_rate),
+        "usage_plan": usage_plan(None, now, True),
+        "credits_overview": credit_overview(data or {}, plan_code),
+    }
+    result["upcoming"] = upcoming_events([], result["billing"], now)
+    if not data:
+        return result
+
+    age = max(0, now - data.get("sampled_at", now))
+    source = {"native": "Antigravity account"}.get(data.get("source"), "Cached snapshot")
+    stale = data.get("source") != "native" or age > 120 or state.get("ok") is False
+    credits_val = number(data.get("ai_credits"))
+    result.update({
+        "plan": plan_code or "google_ai",
+        "plan_label": plan_display_name(plan_code),
+        "active_model": data.get("active_model") or "",
+        "source": source,
+        "stale": stale,
+        "age": duration(age),
+        "updated_at": clock(data.get("sampled_at")),
+        "tokens": data.get("tokens") or {},
+        "daily": data.get("daily") or [],
+        "ai_credits": f"{credits_val:g}" if credits_val is not None else "Not reported",
+        "status_message": (
+            "Live account data" if not stale
+            else "Snapshot only — refresh pending" if state.get("refreshing")
+            else state.get("message", "Cached usage; current account state not verified")
+        ),
+    })
+
+    max_used = 0.0
+    blocked = False
+    for row in sorted(data.get("buckets") or [], key=lambda b: (b["id"] != "gemini", b["id"])):
+        item = dict(row)
+        item["title"] = row.get("name") or ("Gemini Models" if row["id"] == "gemini" else row["id"])
+        item["five_hour_reported"] = any(w.get("minutes") == 300 for w in row.get("windows") or [])
+        item["windows"] = []
+        for w in sorted(row.get("windows") or [], key=lambda w: w.get("minutes") or float("inf")):
+            used = min(100.0, max(0.0, w["used"]))
+            remaining = round(max(0.0, 100.0 - used), 1)
+            bar_remaining = 0 if remaining <= 0 else max(1, round(remaining))
+            max_used = max(max_used, used)
+            reset_at = w.get("reset_at")
+            due = reset_at is not None and reset_at <= now
+            bar_label = window_label(w.get("minutes"))
+            if w.get("minutes") == 7 * 1440 and reset_at is not None:
+                days_left = max(0, math.ceil((reset_at - now) / 86400))
+                bar_label = f"{days_left}d"
+            if reset_at is None:
+                countdown = "Full — window starts on first use" if used == 0 else "Reset not reported"
+                reset_time = "Not started" if used == 0 else "Not reported"
+            elif due:
+                countdown = "Reset due — awaiting server update"
+                reset_time = clock(reset_at)
+            else:
+                countdown = "Resets in " + duration(reset_at - now)
+                reset_time = clock(reset_at)
+            item["windows"].append(dict(
+                w,
+                used=used,
+                remaining=remaining,
+                bar_remaining=bar_remaining,
+                remaining_fraction=min(1.0, max(0.0, remaining / 100.0)),
+                compact_reset=compact_reset(reset_at, now),
+                fraction=min(1.0, used / 100.0),
+                label=window_label(w.get("minutes")),
+                bar_label=bar_label,
+                countdown=countdown,
+                reset_time=reset_time,
+                color="#ff5555" if used >= 95 or w.get("disabled") else "#ffb86c" if used >= 80 else "primary",
+            ))
+        if row["id"] == "gemini":
+            blocked = blocked or row.get("disabled", False) or any(w["remaining"] <= 0 for w in item["windows"])
+        result["buckets"].append(item)
+
+    result["color"] = "#ff5555" if blocked or max_used >= 95 else "#ffb86c" if max_used >= 80 or stale else "primary"
+    main = next((b for b in result["buckets"] if b["id"] == "gemini"), next(iter(result["buckets"]), None))
+    main_stale = stale or (main is not None and now - (main.get("sampled_at") or data.get("sampled_at", now)) > 120)
+    result["usage_plan"] = usage_plan(main, now, main_stale, planner.get("target", 100))
+    result["upcoming"] = upcoming_events(result["buckets"], result["billing"], now)
+
+    summary = " · ".join(f"{w['bar_label']} {w['bar_remaining']:d}%" for w in main["windows"]) if main else ""
+    result["text"] = "Google" + (" ~" if stale else "") + (" · " + summary + " left" if summary else " · details")
+    if blocked:
+        result["text"] += " !"
+
+    lines = [
+        "GOOGLE ANTIGRAVITY USAGE · " + result["plan_label"],
+        "Percentages show quota remaining.",
+        "Weekly days in the bar count down to reset, rounded up.",
+    ]
+    for b in result["buckets"]:
+        lines.append(b["title"] + ":")
+        for w in b["windows"]:
+            lines.append(f"  {w['label']}: {w['remaining']:g}% left · {w['used']:g}% used")
+            if w["reset_at"] is not None:
+                lines.append(f"  {w['countdown']} · {w['reset_time']}")
+            else:
+                lines.append(f"  {w['countdown']}")
+    if result["ai_credits"] != "Not reported":
+        overage_state = "overages: " + result["credits_overview"]["overages_label"]
+        lines.append(f"AI credits: {result['ai_credits']} ({overage_state})")
+    lines += [
+        "Source: " + source + " · updated " + result["age"] + " ago",
+        result["status_message"],
+        "Click: all details · Right-click: refresh",
+    ]
+    result["tooltip"] = "\n".join(lines)
+    result["blocked"] = blocked
+    main_windows = main["windows"] if main else []
+    ring_fraction = min((w["remaining_fraction"] for w in main_windows), default=0.0)
+    if blocked:
+        ring_fraction = 0.0
+    result["bar"] = {
+        "available": True,
+        "stale": stale,
+        "blocked": blocked,
+        "refreshing": state.get("refreshing", False),
+        "ring_fraction": ring_fraction,
+        "color": result["color"],
+        "short_state": "",
+        "windows": [
+            {
+                "label": w["label"],
+                "remaining": w["bar_remaining"],
+                "remaining_fraction": w["remaining_fraction"],
+                "reset": w["compact_reset"],
+                "color": w["color"],
+            }
+            for w in main_windows
+        ],
+    }
+    tooltip_rows = [["Google Antigravity", result["plan_label"]]]
+    for b in result["buckets"]:
+        if b["id"] == "gemini":
+            for w in b["windows"]:
+                key = "5h burst" if w.get("minutes") == 300 else "Weekly pool" if w.get("minutes") == 10080 else f"{w['label']} pool"
+                val = f"{w['remaining']:g}% left"
+                if w.get("reset_at") is not None:
+                    val += f" · {w['countdown'].replace('Resets in ', '')}"
+                else:
+                    val += " · full"
+                tooltip_rows.append([key, val])
+        else:
+            summary_3p = " · ".join(f"{w['label']} {w['bar_remaining']}%" for w in b["windows"])
+            tooltip_rows.append(["Claude / GPT", summary_3p or "No windows"])
+    if result["ai_credits"] != "Not reported":
+        overage_state = "overages: " + result["credits_overview"]["overages_label"]
+        tooltip_rows.append(["AI credits", f"{result['ai_credits']} ({overage_state})"])
+    if result["active_model"]:
+        tooltip_rows.append(["Active model", result["active_model"]])
+    tooltip_rows.append(["Status", ("Limit reached · " if blocked else "") + source + " (" + result["age"] + " ago)"])
+    tooltip_rows.append(["Actions", "Click: usage · Right: refresh · Scroll: style"])
+    result["tooltip_rows"] = tooltip_rows
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--refresh-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--force", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--with-exchange-rate", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--refresh", action="store_true", help="Request an asynchronous account refresh")
+    parser.add_argument("--no-refresh", action="store_true", help="Render the saved snapshot without starting a refresh")
+    parser.add_argument("--billing-amount-aud", default="", help="Recurring subscription charge in AUD, including tax")
+    parser.add_argument("--billing-amount-usd", default="", help="Recurring USD charge to estimate in AUD when no AUD amount is set")
+    parser.add_argument("--billing-date", default="", help="Known subscription payment date (YYYY-MM-DD)")
+    parser.add_argument("--billing-cycle", default="monthly", help="Subscription billing interval: monthly or yearly")
+    parser.add_argument("--usage-target-percent", default="100", help="Optional cumulative usage target by reset (1-100 percent)")
+    parser.add_argument("--plan-tier", default="auto", help="Override the displayed plan benefits or use auto")
+    args = parser.parse_args()
+    os.umask(0o077)
+    # Noctalia can invoke this helper directly, outside the portable CLI.
+    os.environ.pop("QUOTAGLOW_OPENROUTER_API_KEY", None)
+    os.environ.pop("QUOTAGLOW_ZAI_API_KEY", None)
+    if args.refresh_worker:
+        # Do not launch provider CLIs in a caller's project directory.
+        CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chdir(CACHE)
+        os.environ["PWD"] = str(CACHE)
+        os.environ.pop("OLDPWD", None)
+        os.environ["XDG_CACHE_HOME"] = str(CACHE_ROOT)
+        refresh_worker(args.force, args.with_exchange_rate)
+        return
+    data = load(SNAPSHOT)
+    if data and os.environ.get("QUOTAGLOW_LOCAL_STATS") != "1":
+        data.update(tokens={}, daily=[])
+        data.update(active_model="", model_provider="", use_g1_credits=None)
+    if not args.no_refresh:
+        schedule_refresh(args.refresh, bool(args.billing_amount_usd and not args.billing_amount_aud))
+    billing = {
+        "amount_aud": args.billing_amount_aud,
+        "amount_usd": args.billing_amount_usd,
+        "payment_date": args.billing_date,
+        "cycle": args.billing_cycle,
+    }
+    planner = {"target": args.usage_target_percent, "plan_tier": args.plan_tier}
+    print(json.dumps(present(data, load(STATE, {}), billing=billing, exchange_rate=load(EXCHANGE_RATE), planner=planner)))
+
+
+if __name__ == "__main__":
+    main()

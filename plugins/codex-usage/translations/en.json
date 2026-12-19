@@ -1,0 +1,23 @@
+{
+  "settings.bar_style.label": "Bar display style",
+  "settings.bar_style.description": "Choose how compact the bar widget looks. You can also scroll over the widget to cycle styles.",
+  "settings.bar_style.sleek": "Sleek (ring + % + reset)",
+  "settings.bar_style.minimal": "Minimal (ring + %)",
+  "settings.bar_style.labeled": "Labeled (name + ring + % + reset)",
+  "settings.usage_target_percent.label": "Usage target before reset (%)",
+  "settings.usage_target_percent.description": "Set the pace shown on Usage. Choose 100 to use the full allowance by reset or 95 to leave a 5% buffer. This setting does not cap usage.",
+  "settings.api_credit_status.label": "Pro API-credit benefit",
+  "settings.api_credit_status.description": "Record whether you activated the benefit in ChatGPT Billing. This setting does not activate it or read your API balance.",
+  "settings.api_credit_status.unknown": "Not checked",
+  "settings.api_credit_status.not_activated": "Not activated",
+  "settings.api_credit_status.active": "Activated",
+  "settings.billing_amount_usd.label": "Subscription price (USD)",
+  "settings.billing_amount_usd.description": "Enter the full recurring USD price. Converted to an AUD estimate using daily ECB reference rates.",
+  "settings.billing_amount_aud.label": "Exact cost (AUD, optional)",
+  "settings.billing_amount_aud.description": "Set an exact recurring AUD charge, including tax, to override the USD estimate. Leave blank to convert from USD.",
+  "settings.billing_date.label": "Payment date (YYYY-MM-DD)",
+  "settings.billing_date.description": "Enter a known payment date. Future payments follow the same day each billing cycle, adjusted for shorter months.",
+  "settings.billing_cycle.label": "Billing interval",
+  "settings.billing_cycle.monthly": "Monthly",
+  "settings.billing_cycle.yearly": "Yearly"
+}

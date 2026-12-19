@@ -1,0 +1,15 @@
+{
+  "modules-right": ["custom/quotaglow"],
+  "custom/quotaglow": {
+    "exec": "~/.local/bin/quotaglow show codex --format waybar",
+    "return-type": "json",
+    "format": "{text}",
+    "escape": false,
+    "interval": 30,
+    "tooltip": true,
+    "on-click": "~/.local/bin/quotaglow show codex --notify",
+    "on-click-right": "~/.local/bin/quotaglow show codex --refresh",
+    "on-scroll-up": "~/.local/bin/quotaglow cycle codex",
+    "on-scroll-down": "~/.local/bin/quotaglow cycle codex --reverse"
+  }
+}

@@ -1,0 +1,830 @@
+#!/usr/bin/env -S python3 -IB
+"""Read-only Codex usage collector and Noctalia presentation adapter."""
+
+import argparse
+import calendar
+import fcntl
+import json
+import math
+import os
+import queue
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import xml.etree.ElementTree as ET
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+HOME = Path.home()
+CODEX_HOME = Path(os.environ.get("CODEX_HOME", HOME / ".codex"))
+CACHE_ROOT = Path(os.environ.get("XDG_CACHE_HOME", ""))
+if not CACHE_ROOT.is_absolute():
+    CACHE_ROOT = HOME / ".cache"
+CACHE = CACHE_ROOT / "quotaglow" / "codex"
+SNAPSHOT = CACHE / "snapshot.json"
+STATE = CACHE / "refresh.json"
+EXCHANGE_RATE = CACHE / "usd-aud.json"
+EXCHANGE_RATE_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"
+INTERVAL = 60
+TOKEN_FIELDS = ("lifetimeTokens", "peakDailyTokens", "longestRunningTurnSec", "currentStreakDays", "longestStreakDays")
+
+
+def number(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def label(value, default=""):
+    text = str(value or "")[:96]
+    if "://" in text or text.startswith("/"):
+        return default
+    return text if text and re.fullmatch(r"[A-Za-z0-9 _./()+:#-]*", text) else default
+
+
+def amount(value):
+    return str(value) if value is not None and re.fullmatch(r"-?\d+(?:\.\d+)?", str(value)) else None
+
+
+def load(path, default=None):
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else default
+    except (OSError, ValueError):
+        return default
+
+
+def save(path, data):
+    CACHE.mkdir(parents=True, mode=0o700, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=CACHE, delete=False) as handle:
+            temporary = Path(handle.name)
+            json.dump(data, handle)
+        os.replace(temporary, path)
+    finally:
+        if temporary:
+            temporary.unlink(missing_ok=True)
+
+
+def window(raw):
+    if not isinstance(raw, dict):
+        return None
+    used = number(raw.get("usedPercent", raw.get("used_percent")))
+    if used is None:
+        return None
+    minutes = number(raw.get("windowDurationMins", raw.get("window_minutes")))
+    if minutes is None and number(raw.get("limit_window_seconds")) is not None:
+        minutes = number(raw["limit_window_seconds"]) / 60
+    return {
+        "used": max(0, used),
+        "minutes": minutes,
+        "reset_at": number(raw.get("resetsAt", raw.get("resets_at", raw.get("reset_at")))),
+    }
+
+
+def credits(raw):
+    if not isinstance(raw, dict):
+        return None
+    has_credits = raw.get("hasCredits", raw.get("has_credits"))
+    return {
+        "unlimited": raw.get("unlimited") is True,
+        "has_credits": has_credits if isinstance(has_credits, bool) else None,
+        "balance": amount(raw.get("balance")),
+        "overage_limit_reached": raw.get("overage_limit_reached") is True,
+        "approx_local_messages": number(raw.get("approx_local_messages")),
+        "approx_cloud_messages": number(raw.get("approx_cloud_messages")),
+    }
+
+
+def spend_limit(raw):
+    if not isinstance(raw, dict):
+        return None
+    return {
+        "used": amount(raw.get("used")), "limit": amount(raw.get("limit")),
+        "remaining_percent": number(raw.get("remainingPercent", raw.get("remaining_percent"))),
+        "reset_at": number(raw.get("resetsAt", raw.get("resets_at", raw.get("reset_at")))),
+    }
+
+
+def bucket(raw, key="codex", sampled_at=None):
+    rate = raw.get("rate_limit") or raw
+    primary = rate.get("primary", rate.get("primary_window"))
+    secondary = rate.get("secondary", rate.get("secondary_window"))
+    return {
+        "id": label(raw.get("limitId", raw.get("limit_id", key)), key),
+        "name": label(raw.get("limitName", raw.get("limit_name")), label(key, "Codex")),
+        "model": label(raw.get("normalModelSlug")),
+        "plan": label(raw.get("planType", raw.get("plan_type"))),
+        "windows": [w for w in (window(primary), window(secondary)) if w],
+        "credits": credits(raw.get("credits")),
+        "spend": spend_limit(raw.get("individualLimit", raw.get("individual_limit"))),
+        "spend_reached": raw.get("spendControlReached", raw.get("spend_control_reached")) is True,
+        "reached": label(raw.get("rateLimitReachedType", raw.get("rate_limit_reached_type"))),
+        "allowed": rate.get("allowed") if isinstance(rate.get("allowed"), bool) else None,
+        "sampled_at": sampled_at,
+    }
+
+
+def normalize_limits(raw, account_plan="", sampled_at=None):
+    """Allowlist numerical usage fields; never persist raw account/auth responses."""
+    now = sampled_at or time.time()
+    by_id = raw.get("rateLimitsByLimitId") or {}
+    if not by_id and raw.get("rateLimits"):
+        main = raw["rateLimits"]
+        by_id = {label(main.get("limitId"), "codex"): main}
+    result = [bucket(value, label(key, "codex"), now) for key, value in by_id.items() if isinstance(value, dict)]
+    # Do not drop a complementary window supplied only in the compatibility view.
+    main = raw.get("rateLimits")
+    if isinstance(main, dict):
+        compat = bucket(main, label(main.get("limitId"), "codex"), now)
+        match = next((row for row in result if row["id"] == compat["id"]), None)
+        if match is not None:
+            for extra in compat["windows"]:
+                if not any(w["minutes"] == extra["minutes"] for w in match["windows"]):
+                    match["windows"].append(extra)
+            if match["credits"] is None:
+                match["credits"] = compat["credits"]
+        else:
+            result.append(compat)
+    reset = raw.get("rateLimitResetCredits") or {}
+    reset_details = [
+        {"status": label(row.get("status"), "unknown"),
+         "granted_at": number(row.get("grantedAt")),
+         "expires_at": number(row.get("expiresAt")),
+         "no_expiry": "expiresAt" in row and row["expiresAt"] is None}
+        for row in (reset.get("credits") or []) if isinstance(row, dict)
+    ]
+    expiry = [row["expires_at"] for row in reset_details if row["status"] == "available"]
+    return {
+        "source": "native", "sampled_at": now,
+        "plan": label(account_plan) or next((b["plan"] for b in result if b["plan"]), ""),
+        "buckets": result,
+        "ordinary_usage_allowed": raw.get("ordinaryUsageAllowed") if isinstance(raw.get("ordinaryUsageAllowed"), bool) else None,
+        "reset_credits": number(reset.get("availableCount")),
+        "reset_credit_expiry": min((x for x in expiry if x is not None), default=None),
+        "reset_credit_details": reset_details,
+        "tokens": {}, "daily": [],
+    }
+
+
+def check_command(executable):
+    """Fail closed if this CLI could treat a subcommand as a prompt."""
+    result = subprocess.run(
+        [executable, "--help"], stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10, check=False,
+    )
+    if not re.search(r"(?m)^\s*app-server\s+", result.stdout):
+        raise RuntimeError("CLI lacks the required app-server subcommand")
+
+
+class AppServer:
+    def __enter__(self):
+        local = HOME / ".local/bin/codex"
+        executable = str(local) if local.exists() else "codex"
+        check_command(executable)
+        self.process = subprocess.Popen(
+            [executable, "-c", "analytics.enabled=false", "app-server", "--stdio"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, start_new_session=True,
+        )
+        self.messages = queue.Queue()
+        self.sequence = 0
+        self.deadline = time.monotonic() + 40
+        def read():
+            for line in self.process.stdout:
+                try:
+                    message = json.loads(line)
+                    if isinstance(message, dict):
+                        self.messages.put(message)
+                except ValueError:
+                    pass
+            self.messages.put(None)
+        threading.Thread(target=read, daemon=True).start()
+        try:
+            self.call("initialize", {"clientInfo": {"name": "noctalia_usage_widget", "version": "1.0.0"}})
+            self.send({"method": "initialized"})
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def send(self, data):
+        self.process.stdin.write(json.dumps(data) + "\n")
+        self.process.stdin.flush()
+
+    def call(self, method, params=None):
+        self.sequence += 1
+        request = {"method": method, "id": self.sequence}
+        if params is not None:
+            request["params"] = params
+        self.send(request)
+        while True:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Codex usage request timed out")
+            try:
+                response = self.messages.get(timeout=remaining)
+            except queue.Empty:
+                raise TimeoutError("Codex usage request timed out") from None
+            if response is None:
+                raise RuntimeError("Codex account service unavailable")
+            if response.get("id") == self.sequence:
+                if "error" in response:
+                    raise RuntimeError("Codex account endpoint unavailable")
+                return response.get("result") or {}
+            if "id" in response and "method" in response:
+                self.send({"id": response["id"], "error": {"code": -32601, "message": "Read-only usage client"}})
+
+    def __exit__(self, *_):
+        if self.process.poll() is None:
+            try:
+                os.killpg(self.process.pid, signal.SIGTERM)
+                self.process.wait(timeout=3)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                if self.process.poll() is None:
+                    os.killpg(self.process.pid, signal.SIGKILL)
+                    self.process.wait()
+        for handle in (self.process.stdin, self.process.stdout):
+            handle.close()
+
+
+def native_snapshot():
+    with AppServer() as client:
+        raw = client.call("account/rateLimits/read")
+        result = normalize_limits(raw)
+        if not result["buckets"]:
+            raise RuntimeError("No subscription quotas reported")
+        try:
+            usage = client.call("account/usage/read")
+            result["tokens"] = {key: number((usage.get("summary") or {}).get(key)) for key in TOKEN_FIELDS}
+            result["daily"] = [
+                {"date": row["startDate"], "tokens": number(row.get("tokens"))}
+                for row in (usage.get("dailyUsageBuckets") or [])
+                if isinstance(row, dict) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(row.get("startDate", "")))
+                and number(row.get("tokens")) is not None
+            ][-90:]
+        except (RuntimeError, TimeoutError):
+            pass  # Quotas remain useful when account token activity is not supplied.
+        return result
+
+
+def local_snapshot():
+    """Read only usage events from bounded log tails, never cache conversation text."""
+    if os.environ.get("QUOTAGLOW_LOCAL_STATS") != "1":
+        return None
+    found = {}
+    candidates = []
+    for path in CODEX_HOME.glob("sessions/*/*/*/*.jsonl"):
+        try:
+            candidates.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    files = [path for _, path in sorted(candidates, reverse=True)[:8]]
+    for path in files:
+        try:
+            with path.open("rb") as handle:
+                handle.seek(max(0, path.stat().st_size - 1048576))
+                lines = handle.read().splitlines()
+            for line in lines:
+                try:
+                    event = json.loads(line)
+                    payload = event.get("payload") or {}
+                    raw = payload.get("rate_limits") if payload.get("type") == "token_count" else None
+                    if not isinstance(raw, dict):
+                        continue
+                    stamp = datetime.fromisoformat(event["timestamp"]).timestamp()
+                    key = label(raw.get("limit_id"), "codex")
+                    if key not in found or stamp > found[key][0]:
+                        found[key] = (stamp, bucket(raw, key, stamp))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+        except OSError:
+            continue
+    if found:
+        rows = [value[1] for value in found.values()]
+        return {
+            "source": "session", "sampled_at": max(value[0] for value in found.values()),
+            "plan": next((row["plan"] for row in rows if row["plan"]), ""),
+            "buckets": rows, "reset_credits": None, "tokens": {}, "daily": [],
+            "ordinary_usage_allowed": None,
+        }
+    return None
+
+
+def normalize_exchange_rate(raw, now):
+    if not isinstance(raw, dict) or raw.get("base") != "USD" or raw.get("quote") != "AUD":
+        return None
+    rate = number(raw.get("rate"))
+    try:
+        published = date.fromisoformat(str(raw.get("date", "")))
+    except ValueError:
+        return None
+    if rate is None or rate <= 0 or published > datetime.fromtimestamp(now, UTC).date():
+        return None
+    return {"base": "USD", "quote": "AUD", "rate": rate, "date": published.isoformat()}
+
+
+def ecb_exchange_rate(payload, now):
+    root = ET.fromstring(payload)
+    for observation in root.iter():
+        if "time" not in observation.attrib:
+            continue
+        rates = {row.get("currency"): number(row.get("rate")) for row in observation}
+        usd, aud = rates.get("USD"), rates.get("AUD")
+        if usd is None or aud is None or usd <= 0 or aud <= 0:
+            continue
+        result = normalize_exchange_rate({"base": "USD", "quote": "AUD", "rate": aud / usd,
+                                          "date": observation.get("time")}, now)
+        if result:
+            return result
+    raise ValueError("No valid USD/AUD exchange rate reported")
+
+
+def refresh_exchange_rate():
+    """Refresh public reference rates daily; retain the last rate on failure."""
+    now = time.time()
+    cached = load(EXCHANGE_RATE, {})
+    age = now - (number(cached.get("retrieved_at")) or 0)
+    retry_age = now - (number(cached.get("attempted_at")) or 0)
+    if normalize_exchange_rate(cached, now) and 0 <= age < 86400:
+        return
+    if 0 <= retry_age < 3600:
+        return
+    cached["attempted_at"] = now
+    save(EXCHANGE_RATE, cached)
+    try:
+        request = Request(EXCHANGE_RATE_URL, headers={"User-Agent": "Noctalia-Codex-Usage/1.3"})
+        with urlopen(request, timeout=8) as response:
+            payload = response.read(65537)
+        if len(payload) > 65536:
+            raise ValueError("Exchange-rate response too large")
+        result = ecb_exchange_rate(payload, now)
+        result.update({"retrieved_at": now, "attempted_at": now})
+        save(EXCHANGE_RATE, result)
+    except (OSError, ValueError, ET.ParseError):
+        pass
+
+
+def refresh_worker(force=False, with_exchange_rate=False):
+    CACHE.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with (CACHE / "refresh.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        state = load(STATE, {})
+        now = time.time()
+        if now - state.get("attempted_at", 0) < (10 if force else INTERVAL):
+            return
+        save(STATE, {"attempted_at": now, "refreshing": True})
+        try:
+            data = native_snapshot()
+            save(SNAPSHOT, data)
+            save(STATE, {"attempted_at": now, "refreshing": False, "ok": True})
+        except (OSError, RuntimeError, TimeoutError, ValueError, TypeError, AttributeError, OverflowError, subprocess.SubprocessError):
+            previous = load(SNAPSHOT)
+            fallback = local_snapshot()
+            if fallback and (not previous or fallback["sampled_at"] > previous.get("sampled_at", 0)):
+                save(SNAPSHOT, fallback)
+            save(STATE, {"attempted_at": now, "refreshing": False, "ok": False,
+                         "message": "Live account refresh unavailable. Open Codex and check sign-in or connectivity."})
+        if with_exchange_rate:
+            refresh_exchange_rate()
+
+
+def schedule_refresh(force=False, with_exchange_rate=False):
+    state = load(STATE, {})
+    if time.time() - state.get("attempted_at", 0) >= (10 if force else INTERVAL):
+        command = [sys.executable, "-IB", str(Path(__file__).resolve()), "--refresh-worker"]
+        if force:
+            command.append("--force")
+        if with_exchange_rate:
+            command.append("--with-exchange-rate")
+        subprocess.Popen(command,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def duration(seconds):
+    if seconds is None:
+        return "Not reported"
+    seconds = max(0, int(seconds))
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    return f"{days}d {hours}h" if days else f"{hours}h {minutes}m" if hours else f"{minutes}m" if minutes else "<1m"
+
+
+def compact_reset(reset_at, now):
+    if reset_at is None:
+        return ""
+    seconds = reset_at - now
+    if seconds <= 0:
+        return "now"
+    if seconds < 3600:
+        return f"{max(1, int(seconds // 60))}m"
+    if seconds < 86400:
+        return f"{max(1, round(seconds / 3600))}h"
+    return f"{max(1, round(seconds / 86400))}d"
+
+
+def window_label(minutes):
+    if not minutes:
+        return "Quota"
+    if minutes % 1440 == 0:
+        return f"{minutes / 1440:g}d"
+    if minutes % 60 == 0:
+        return f"{minutes / 60:g}h"
+    return f"{minutes:g}m"
+
+
+def clock(stamp):
+    if stamp is None:
+        return "Not reported"
+    try:
+        return datetime.fromtimestamp(stamp).astimezone().strftime("%a %d %b · %H:%M %Z")
+    except (ValueError, OSError, OverflowError):
+        return "Not reported"
+
+
+def subscription_details(settings, now, exchange_rate=None):
+    """Show a user-supplied billing schedule, independently of quota resets."""
+    result = {"cost": "Not set", "next_payment": "Not set", "countdown": "",
+              "days_until_payment": None, "color": "on_surface_variant",
+              "original_cost": "", "exchange_rate_note": "", "estimated": False}
+    messages = []
+    charge = str(settings.get("amount_aud") or "").strip()
+    usd_charge = str(settings.get("amount_usd") or "").strip()
+    payment_date = str(settings.get("payment_date") or "").strip()
+    cycle = settings.get("cycle", "monthly")
+    interval = {"monthly": 1, "yearly": 12}.get(cycle)
+    if interval is None:
+        result["note"] = "Choose monthly or yearly in Settings."
+        return result
+    period = "month" if cycle == "monthly" else "year"
+    valid_usd = re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,2})?", usd_charge)
+    if valid_usd:
+        result["original_cost"] = f"US${Decimal(usd_charge):,.2f} / {period}"
+    if charge:
+        if re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,2})?", charge):
+            result["cost"] = f"A${Decimal(charge):,.2f} / {period}"
+        else:
+            messages.append("Enter a valid AUD amount with up to two decimal places.")
+    elif usd_charge:
+        if valid_usd:
+            fx = normalize_exchange_rate(exchange_rate, now)
+            result["estimated"] = True
+            if fx:
+                converted = Decimal(usd_charge) * Decimal(str(fx["rate"]))
+                result["cost"] = f"≈ A${converted:,.2f} / {period}"
+                published = date.fromisoformat(fx["date"])
+                old = (datetime.fromtimestamp(now, UTC).date() - published).days > 7
+                result["exchange_rate_note"] = ("Cached " if old else "") + f"ECB rate · {published:%d %b %Y}: US$1 = A${fx['rate']:.4f}"
+                messages.append("AUD estimate; exchange rates, taxes and bank fees may change the final charge.")
+            else:
+                result["cost"] = "Rate unavailable"
+                messages.append("The AUD estimate will appear when an exchange rate is available.")
+        else:
+            messages.append("Enter a valid USD amount with up to two decimal places.")
+    else:
+        messages.append("Add your subscription cost in Settings.")
+    if payment_date:
+        try:
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", payment_date):
+                raise ValueError("Expected YYYY-MM-DD")
+            anchor = date.fromisoformat(payment_date)
+            today = datetime.fromtimestamp(now).astimezone().date()
+            next_payment = anchor
+            if anchor < today:
+                months = (today.year - anchor.year) * 12 + today.month - anchor.month
+                first_offset = months // interval * interval
+                for offset in (first_offset, first_offset + interval):
+                    year, month = divmod(anchor.year * 12 + anchor.month - 1 + offset, 12)
+                    month += 1
+                    day = min(anchor.day, calendar.monthrange(year, month)[1])
+                    next_payment = date(year, month, day)
+                    if next_payment >= today:
+                        break
+            days_left = (next_payment - today).days
+            result.update({
+                "next_payment": next_payment.strftime("%a %d %b %Y"),
+                "next_payment_date": next_payment.isoformat(),
+                "days_until_payment": days_left,
+                "countdown": "Due today" if days_left == 0 else "Due tomorrow" if days_left == 1 else f"Due in {days_left} days",
+                "color": "#ffb86c" if days_left <= 3 else "on_surface_variant",
+            })
+        except (ValueError, OverflowError):
+            messages.append("Enter a valid payment date as YYYY-MM-DD in Settings.")
+    else:
+        messages.append("Add a payment date in Settings.")
+    result["note"] = " ".join(messages) if messages else "The saved schedule estimates renewals. Payment status is unknown."
+    if not (charge or usd_charge or payment_date):
+        result["note"] = "Set a price and payment date in Settings to track renewals."
+    return result
+
+
+def usage_plan(main, now, stale, target=100, ordinary_allowed=None):
+    """Spread a chosen usage target over the actual time left in this window."""
+    target = number(target)
+    target = target if target is not None and 1 <= target <= 100 else 100
+    result = {"available": False, "status": "unavailable", "checkpoints": [],
+              "other_limits": [], "target": target,
+              "message": "Waiting for an account usage window."}
+    if not main or not main.get("windows"):
+        return result
+    windows = main["windows"]
+    window = next((w for w in windows if w.get("minutes") == 10080),
+                  max(windows, key=lambda w: w.get("minutes") or 0))
+    # Mark the featured window for the panel so each limit is shown once.
+    result["bucket_id"] = main.get("id")
+    result["window_index"] = next(i for i, w in enumerate(windows, 1) if w is window)
+    used = min(100, max(0, window["used"]))
+    reset = number(window.get("reset_at"))
+    remaining = 100 - used
+    result.update({"available": True, "used": used, "remaining": remaining,
+                   "fraction": used / 100, "reset_at": reset, "reset_time": clock(reset),
+                   "name": "Weekly allowance" if window.get("minutes") == 10080 else window["label"] + " allowance",
+                   "color": window.get("color", "primary"),
+                   "additional_to_target": max(0, target - used)})
+    for other in windows:
+        if other is not window:
+            result["other_limits"].append(f"{other['label']} limit: {other['remaining']:g}% left · {other['countdown']}")
+    if reset is None:
+        result.update(status="unknown_reset", message="Reset time is not reported; a dated plan is unavailable.")
+        return result
+    seconds_left = reset - now
+    result["time_left"] = duration(seconds_left)
+    result["seconds_left"] = seconds_left
+    if seconds_left <= 0:
+        result.update(status="reset_due", message="Reset is due. Refresh to confirm the new allowance.")
+        return result
+    if stale:
+        result.update(status="stale", message="This is a saved snapshot. Refresh before relying on a usage plan.")
+        return result
+    blocked = (ordinary_allowed is False or main.get("allowed") is False
+               or bool(main.get("reached")) or main.get("spend_reached", False))
+    if blocked or any(w["remaining"] <= 0 for w in windows):
+        result.update(status="blocked", message="An account limit is reached. Check the reset times or available reset credits.")
+        return result
+    if used >= target:
+        result.update(status="target_reached", message=f"Your {target:g}% target is reached; {remaining:g}% of this allowance remains.")
+        return result
+    if seconds_left < 60:
+        result.update(status="reset_soon", message="Less than a minute to reset. Check the fresh allowance before planning more work.")
+        return result
+    additional = target - used
+    result.update(status="ready", points_per_day=additional * 86400 / seconds_left,
+                  pace_amount=additional * (3600 if seconds_left < 86400 else 86400) / seconds_left,
+                  pace_unit="points/hour" if seconds_left < 86400 else "points/day",
+                  message="The suggested pace uses the time left until reset.")
+    today = datetime.fromtimestamp(now).date()
+    next_day = today + timedelta(days=1)
+    # Local midnights use the host timezone, including daylight-saving changes.
+    for _ in range(7):
+        midnight = datetime.combine(next_day, datetime.min.time()).timestamp()
+        if midnight >= reset:
+            break
+        fraction = (midnight - now) / seconds_left
+        checkpoint_used = min(target, used + additional * fraction)
+        day = next_day - timedelta(days=1)
+        result["checkpoints"].append({
+            "at": midnight, "label": "Tonight" if day == today else day.strftime("%a %d %b") + " night",
+            "used": checkpoint_used, "remaining": 100 - checkpoint_used,
+        })
+        next_day += timedelta(days=1)
+    result["checkpoints"].append({"at": reset, "label": "By reset", "used": target, "remaining": 100 - target})
+    return result
+
+
+# Account planType values in Codex's subscription.rs. A saved charge can
+# belong to an earlier tier and must never determine current entitlements.
+PRO_TIERS = {"prolite": 100, "pro": 200, "promax": 500}
+
+
+def credit_overview(data, now, planner):
+    count = number(data.get("reset_credits"))
+    expiry = number(data.get("reset_credit_expiry"))
+    details = []
+    for row in sorted(data.get("reset_credit_details") or [], key=lambda r: r.get("expires_at") or float("inf")):
+        if row.get("status") != "available":
+            continue
+        expires = row.get("expires_at")
+        details.append({"granted": clock(row.get("granted_at")),
+                        "expires": "No expiry reported" if row.get("no_expiry") else clock(expires)})
+    main = next((b for b in data.get("buckets") or [] if b["id"] == "codex"), None)
+    extra = (main or {}).get("credits") or {}
+    extra_balance = "Unlimited" if extra.get("unlimited") else extra.get("balance")
+    if extra_balance is None:
+        extra_balance = "0" if extra.get("has_credits") is False else "Not reported"
+    status = planner.get("api_credit_status", "unknown")
+    if status not in ("unknown", "not_activated", "active"):
+        status = "unknown"
+    grant = PRO_TIERS.get(data.get("plan"))
+    return {
+        "reset_count": f"{count:g}" if count is not None else "Not reported",
+        "reset_expiry": clock(expiry), "reset_expiry_at": expiry,
+        "reset_expiry_countdown": ("Expiry passed — refresh to check" if expiry <= now else "Expires in " + duration(expiry - now)) if expiry is not None and count else "",
+        "reset_details": details,
+        "reset_details_note": "Some grant details are not reported." if count is not None and len(details) < count else "",
+        "reset_grant_schedule": "Not reported by your account",
+        "extra_balance": extra_balance,
+        "api_status": status,
+        "api_status_label": {"unknown": "Not checked", "not_activated": "Not activated", "active": "Activated (your setting)"}[status],
+        "api_grant": f"US${grant:,.0f} / billing cycle" if grant is not None else "Check your plan's eligibility",
+        "api_balance": "Not available in this usage feed",
+    }
+
+
+def upcoming_events(plan, billing, credits):
+    events = []
+    if plan.get("reset_at") is not None:
+        events.append({"at": plan["reset_at"], "title": "Usage window resets", "when": plan["reset_time"]})
+    if billing.get("next_payment_date"):
+        day = date.fromisoformat(billing["next_payment_date"])
+        events.append({"at": datetime.combine(day, datetime.min.time()).timestamp(),
+                       "title": "Subscription renews", "when": billing["next_payment"] + " · date only"})
+    if credits.get("reset_expiry_at") is not None and credits["reset_count"] not in ("0", "Not reported"):
+        events.append({"at": credits["reset_expiry_at"], "title": "Next reset-credit expiry", "when": credits["reset_expiry"]})
+    return sorted(events, key=lambda event: event["at"])
+
+
+def present(data, state, now=None, billing=None, exchange_rate=None, planner=None):
+    now = time.time() if now is None else now
+    billing, planner = billing or {}, planner or {}
+    result = {"available": bool(data), "refreshing": state.get("refreshing", False), "buckets": [],
+              "tokens": {}, "daily": [], "plan": "Not reported", "source": "Unavailable",
+              "plan_label": "Plan unknown", "plan_source": "unknown",
+              "text": "Codex · unavailable", "color": "#ffb86c", "tooltip": "Waiting for Codex usage. Click for details.",
+              "tooltip_rows": [["Codex", "Unavailable"], ["Status", state.get("message", "Waiting for first usage snapshot")], ["Actions", "Click: usage · Right: refresh"]],
+              "bar": {"available": False, "stale": True, "blocked": False, "refreshing": state.get("refreshing", False),
+                      "ring_fraction": 0.0, "color": "#ffb86c", "short_state": "—", "windows": []},
+              "status_message": state.get("message", "Waiting for first usage snapshot"), "reset_credits": "Not reported",
+              "billing": subscription_details(billing, now, exchange_rate),
+              "usage_plan": usage_plan(None, now, True),
+              "credits_overview": credit_overview(data or {}, now, planner)}
+    result["upcoming"] = upcoming_events(result["usage_plan"], result["billing"], result["credits_overview"])
+    if not data:
+        return result
+    age = max(0, now - data.get("sampled_at", now))
+    source = {"native": "Codex account", "session": "Local session snapshot"}.get(data.get("source"), "Cached snapshot")
+    stale = data.get("source") != "native" or age > 120 or state.get("ok") is False
+    result.update({"plan": data.get("plan") or "Not reported", "source": source, "stale": stale,
+                   "age": duration(age), "updated_at": clock(data.get("sampled_at")), "tokens": data.get("tokens") or {},
+                   "daily": data.get("daily") or [], "reset_credits": data.get("reset_credits") if data.get("reset_credits") is not None else "Not reported",
+                   "reset_credit_expiry": clock(data.get("reset_credit_expiry")),
+                   "status_message": "Live account data" if not stale else "Snapshot only — refresh pending" if state.get("refreshing") else state.get("message", "Cached usage; current account state not verified")})
+    max_used, blocked = 0, data.get("ordinary_usage_allowed") is False
+    for row in sorted(data.get("buckets") or [], key=lambda b: (b["id"] != "codex", b["id"])):
+        item = dict(row)
+        item["title"] = "Codex" if row["id"] == "codex" else row["name"] or row["id"]
+        item["five_hour_reported"] = any(w.get("minutes") == 300 for w in row["windows"])
+        if row.get("spend"):
+            spend = row["spend"]
+            reset = spend.get("reset_at")
+            item["spend"] = dict(spend, reset_time=clock(reset),
+                countdown="Reset due — awaiting server update" if reset is not None and reset <= now
+                else "Resets in " + duration(reset - now) if reset is not None else "Reset not reported")
+        item["windows"] = []
+        for w in sorted(row["windows"], key=lambda w: w.get("minutes") or float("inf")):
+            used = w["used"]
+            remaining = round(max(0.0, 100.0 - used), 1)
+            bar_remaining = 0 if remaining <= 0 else max(1, round(remaining))
+            max_used = max(max_used, used)
+            due = w.get("reset_at") is not None and w["reset_at"] <= now
+            bar_label = window_label(w.get("minutes"))
+            if w.get("minutes") == 7 * 1440 and w.get("reset_at") is not None:
+                days_left = max(0, math.ceil((w["reset_at"] - now) / 86400))
+                bar_label = f"{days_left}d"
+            item["windows"].append(dict(w, label=window_label(w.get("minutes")),
+                bar_label=bar_label,
+                remaining=remaining, bar_remaining=bar_remaining,
+                remaining_fraction=min(1.0, max(0.0, remaining / 100.0)),
+                compact_reset=compact_reset(w.get("reset_at"), now),
+                fraction=min(1, used / 100),
+                countdown="Reset due — awaiting server update" if due else "Resets in " + duration(w["reset_at"] - now) if w.get("reset_at") else "Reset not reported",
+                reset_time=clock(w.get("reset_at")), color="#ff5555" if used >= 95 else "#ffb86c" if used >= 80 else "primary"))
+        blocked = blocked or row.get("allowed") is False or bool(row.get("reached")) or row.get("spend_reached", False)
+        result["buckets"].append(item)
+    result["color"] = "#ff5555" if blocked or max_used >= 95 else "#ffb86c" if max_used >= 80 or stale else "primary"
+    main = next((b for b in result["buckets"] if b["id"] == "codex"), next(iter(result["buckets"]), None))
+    main_stale = stale or (main is not None and now - (main.get("sampled_at") or data.get("sampled_at", now)) > 120)
+    result["usage_plan"] = usage_plan(main, now, main_stale, planner.get("target", 100), data.get("ordinary_usage_allowed"))
+    result["upcoming"] = upcoming_events(result["usage_plan"], result["billing"], result["credits_overview"])
+    summary = " · ".join(f"{w['bar_label']} {w['remaining']:g}%" for w in main["windows"]) if main else ""
+    result["text"] = "Codex" + (" ~" if stale else "") + (" · " + summary + " left" if summary else " · details")
+    if blocked:
+        result["text"] += " !"
+    tier = PRO_TIERS.get(result["plan"])
+    plan = f"Pro {tier}" if tier else result["plan"].replace("_", " ").title()
+    result["plan_label"] = plan
+    if tier:
+        result["plan_price"] = f"US${tier} / month"
+    if data.get("plan"):
+        result["plan_source"] = "account" if data.get("source") == "native" else "snapshot"
+    price = number(billing.get("amount_usd"))
+    if tier and price is not None and price != tier:
+        result["billing"]["warning"] = (
+            f"The saved USD amount differs from {plan} (US${tier}/month). "
+            "Check your billing settings against your receipt."
+        )
+    lines = ["CODEX USAGE · " + plan, "Percentages show quota remaining.",
+             "Weekly days in the bar count down to reset, rounded up."]
+    for b in result["buckets"]:
+        lines += [b["title"] + ":"]
+        if b["id"] == "codex" and not b["five_hour_reported"]:
+            lines += ["  5h: no separate limit reported for this account"]
+        lines += [f"  {w['label']}: {w['remaining']:g}% left · {w['used']:g}% used\n  {w['countdown']} · {w['reset_time']}" for w in b["windows"]]
+    lines += ["Source: " + source + " · updated " + result["age"] + " ago", result["status_message"], "Click: all details · Right-click: refresh"]
+    result["tooltip"] = "\n".join(lines)
+    result["blocked"] = blocked
+    main_windows = main["windows"] if main else []
+    ring_fraction = min((w["remaining_fraction"] for w in main_windows), default=0.0)
+    if blocked:
+        ring_fraction = 0.0
+    result["bar"] = {
+        "available": True,
+        "stale": stale,
+        "blocked": blocked,
+        "refreshing": state.get("refreshing", False),
+        "ring_fraction": ring_fraction,
+        "color": result["color"],
+        "short_state": "",
+        "windows": [
+            {
+                "label": w["label"],
+                "remaining": w["bar_remaining"],
+                "remaining_fraction": w["remaining_fraction"],
+                "reset": w["compact_reset"],
+                "color": w["color"],
+            }
+            for w in main_windows
+        ],
+    }
+    tooltip_rows = [["Codex", plan]]
+    for b in result["buckets"]:
+        for w in b["windows"]:
+            key = f"{w['label']} pool" if b["id"] == "codex" else f"{b['title']} {w['label']}"
+            val = f"{w['remaining']:g}% left"
+            if w.get("reset_at") is not None:
+                val += f" · {w['countdown'].replace('Resets in ', '')}"
+            tooltip_rows.append([key, val])
+            if b["id"] == "codex" and w.get("reset_at") is not None:
+                tooltip_rows.append(["Resets", w["reset_time"]])
+    if result["credits_overview"]["reset_count"] not in ("0", "Not reported"):
+        tooltip_rows.append(["Reset credits", result["credits_overview"]["reset_count"]])
+    tooltip_rows.append(["Status", ("Limit reached · " if blocked else "") + source + " (" + result["age"] + " ago)"])
+    tooltip_rows.append(["Actions", "Click: usage · Right: refresh · Scroll: style"])
+    result["tooltip_rows"] = tooltip_rows
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--refresh-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--force", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--with-exchange-rate", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--refresh", action="store_true", help="Request an asynchronous account refresh")
+    parser.add_argument("--no-refresh", action="store_true", help="Render the saved snapshot without starting a refresh")
+    parser.add_argument("--billing-amount-aud", default="", help="Recurring subscription charge in AUD, including tax")
+    parser.add_argument("--billing-amount-usd", default="", help="Recurring USD charge to estimate in AUD when no AUD amount is set")
+    parser.add_argument("--billing-date", default="", help="Known subscription payment date (YYYY-MM-DD)")
+    parser.add_argument("--billing-cycle", default="monthly", help="Subscription billing interval: monthly or yearly")
+    parser.add_argument("--usage-target-percent", default="100", help="Optional cumulative usage target by reset (1-100 percent)")
+    parser.add_argument("--api-credit-status", default="unknown", help="API benefit activation: unknown, not_activated, or active")
+    args = parser.parse_args()
+    os.umask(0o077)
+    # Noctalia can invoke this helper directly, outside the portable CLI.
+    os.environ.pop("QUOTAGLOW_OPENROUTER_API_KEY", None)
+    os.environ.pop("QUOTAGLOW_ZAI_API_KEY", None)
+    if args.refresh_worker:
+        # Do not launch provider CLIs in a caller's project directory.
+        CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chdir(CACHE)
+        os.environ["PWD"] = str(CACHE)
+        os.environ.pop("OLDPWD", None)
+        os.environ["XDG_CACHE_HOME"] = str(CACHE_ROOT)
+        refresh_worker(args.force, args.with_exchange_rate)
+        return
+    data = load(SNAPSHOT)
+    if data and data.get("source") == "session" and os.environ.get("QUOTAGLOW_LOCAL_STATS") != "1":
+        data = None
+    if not args.no_refresh:
+        schedule_refresh(args.refresh, bool(args.billing_amount_usd and not args.billing_amount_aud))
+    billing = {"amount_aud": args.billing_amount_aud, "amount_usd": args.billing_amount_usd,
+               "payment_date": args.billing_date, "cycle": args.billing_cycle}
+    planner = {"target": args.usage_target_percent, "api_credit_status": args.api_credit_status}
+    print(json.dumps(present(data, load(STATE, {}), billing=billing, exchange_rate=load(EXCHANGE_RATE), planner=planner)))
+
+
+if __name__ == "__main__":
+    main()
