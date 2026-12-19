@@ -7,7 +7,7 @@ function M.color(value, fallback)
   return value or fallback or "on_surface"
 end
 
-function M.read(force, callback)
+function M.read(force, callback, graphs)
   local command = {
     noctalia.expandPath("~/.local/share/quotaglow/bin/noctalia-google-usage"),
     "--billing-amount-aud=" .. tostring(noctalia.getConfig("billing_amount_aud") or ""),
@@ -18,6 +18,7 @@ function M.read(force, callback)
     "--plan-tier=" .. tostring(noctalia.getConfig("plan_tier") or "auto"),
   }
   if force then table.insert(command, "--refresh") end
+  if graphs then table.insert(command, "--graphs") end
   local launched = noctalia.runAsync(command, function(result)
     if result.exitCode ~= 0 then
       callback(nil)
@@ -119,7 +120,7 @@ function M.number(value)
   if type(value) ~= "number" then return "Not reported" end
   local digits = string.format("%.0f", value)
   local grouped = digits:reverse():gsub("(%d%d%d)", "%1,"):reverse()
-  return grouped:gsub("^,", "")
+  return (grouped:gsub("^,", ""))
 end
 
 function M.openUrl(url)

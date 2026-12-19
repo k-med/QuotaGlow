@@ -74,9 +74,9 @@ class NativeCollectors(unittest.TestCase):
     def script(self, provider):
         return ROOT / "bin" / f"noctalia-{provider}-usage"
 
-    def invoke(self, provider, flag="--no-refresh", **extra):
+    def invoke(self, provider, flag="--no-refresh", *flags, **extra):
         result = subprocess.run(
-            [sys.executable, str(self.script(provider)), flag],
+            [sys.executable, "-IB", str(self.script(provider)), flag, *flags],
             env={**self.env, **extra}, cwd=self.home, text=True,
             capture_output=True, check=True, timeout=10,
         )
@@ -92,6 +92,7 @@ class NativeCollectors(unittest.TestCase):
             with self.subTest(provider=provider):
                 result = self.invoke(provider)
                 self.assertFalse(result["bar"]["available"])
+                self.assertEqual(self.invoke(provider, "--no-refresh", "--graphs")["quota_graphs"], [])
                 self.assertFalse(self.cache(provider).exists())
 
     def test_direct_worker_isolates_keys_and_invalid_cache_roots(self):
@@ -126,10 +127,28 @@ class NativeCollectors(unittest.TestCase):
                 self.assertFalse(result["bar"]["windows"][0]["reset"])
                 self.assertTrue(result["tooltip_rows"])
                 self.assertNotIn("never-store-this", json.dumps(result))
+                self.assertNotIn("quota_graphs", result)
                 if provider == "codex":
                     self.assertEqual(result["tokens"]["lifetimeTokens"], 42)
                 (cache / "refresh.json").write_text('{"ok": false}')
                 self.assertTrue(self.invoke(provider)["bar"]["stale"])
+
+    def test_history_is_private_and_only_sent_to_panels(self):
+        for provider in PROVIDERS:
+            with self.subTest(provider=provider):
+                self.fake_cli(provider)
+                self.invoke(provider, "--refresh-worker")
+                history = self.cache(provider) / "quota-history.sqlite3"
+                self.assertEqual(history.stat().st_mode & 0o077, 0)
+                self.assertNotIn(b"never-store-this", history.read_bytes())
+                before = history.stat().st_mtime_ns
+                panel = self.invoke(provider, "--no-refresh", "--graphs")
+                self.assertEqual(history.stat().st_mtime_ns, before)
+                self.assertEqual(panel["bar"], self.invoke(provider)["bar"])
+                short, week = panel["quota_graphs"][0]["charts"]
+                for chart in (short, week):
+                    self.assertEqual(len([point for point in chart["bins"] if point]), 1)
+                    self.assertIn(False, chart["bins"])
 
     def test_cli_reads_native_bar_only(self):
         for provider in PROVIDERS:

@@ -25,6 +25,7 @@ def payload():
         "cli",
         "dashboard",
         "feeds",
+        "history",
         "providers",
         "sources",
     ):
@@ -34,6 +35,7 @@ def payload():
         if name != "quotaglow":
             yield Path("bin") / f"noctalia-{name}"
             yield folder / "benefits.luau"
+            yield folder / "graphs.luau"
         for filename in (
             "plugin.toml",
             "client.luau",

@@ -32,7 +32,35 @@ Add each enabled widget to your preferred bar in Noctalia’s bar settings. The 
 | Google Usage | `k-med/google-usage:usage` | `agy usage --json` for Antigravity model pools. Credits are shown only if supplied with usage |
 | Grok Usage | `k-med/grok-usage:usage` | `grok agent --no-leader stdio` for usage, billing limits and auto-top-up status |
 
-Click for details. Right-click to request a refresh. Scroll to cycle between sleek, minimal and labeled styles. Save your preferred startup style in the plugin settings. The ring shows the tightest remaining allowance in the primary pool. A tilde indicates a stale reading. The usage target adjusts the pacing guide and has no effect on your account. Plan comparisons are static reference material. Check the linked provider pages for current terms in your region.
+Click a widget to open **Usage**. Right-click to request a refresh. Scroll to cycle between sleek, minimal and labeled styles. Save your preferred startup style in the plugin settings. The bar ring shows the tightest remaining allowance in the primary pool. A tilde indicates a stale reading.
+
+To update an existing installation, run `python3 install.py --apply` from the new checkout or unpacked release. Your bar layout and preferences stay in place. If the old panel is still open, reload the plugin in Noctalia.
+
+## Read the Usage panel
+
+The **% left** ring and reset countdown come first. The panel tracks the weekly allowance when available, otherwise the longest reported window. A tighter short-term limit can make the bar ring lower than the panel ring.
+
+The **five-hour graph** sits above the **seven-day graph**. Both show usage over time. Hover over a bar to see the reading and its local time. Each graph has its own scale.
+
+| Graph label | What the bars show |
+| --- | --- |
+| **5-hour window** or **7-day window** | The percentage used so far in the provider’s current window, from its start to now. The caption shows when it resets. |
+| **Last 5 hours** or **Last 7 days** | When the provider lacks a matching reset window, the graph tracks changes since the first reading in the trailing interval. The label names the quota being measured. For example, a rise from 20% to 23.5% used on a weekly quota shows as **3.5% of weekly quota**. |
+
+<details>
+<summary>Preview Google’s model selector and Grok’s rolling five-hour graph</summary>
+
+<br>
+<a href="google-usage.png"><img src="google-usage.png" width="49%" alt="Google Antigravity with Gemini selected and a separate Claude and GPT button above the two graphs"></a>
+<a href="grok-usage.png"><img src="grok-usage.png" width="49%" alt="Grok graphs showing the last five hours of spending from the weekly pool and the week so far"></a>
+
+*Offscreen panel previews with sample data. Appearance varies with your theme.*
+
+</details>
+
+History builds as the collector refreshes, even with the panel closed. A trailing graph needs two readings to show a change. Empty spaces mark missing readings and a short mark at the baseline can represent zero. On Google Antigravity, switch between **Gemini** and **Claude & GPT** when both pools are available. This changes the graphs only.
+
+Below the graphs, check the exact reset time, suggested pace and any other limits. Changing the usage target adjusts the pace without changing your account. The **Plan** tab includes reference information and links to current provider terms for your region.
 
 ## Recreate the top bar
 
@@ -52,14 +80,15 @@ Run a helper directly to see its local JSON. Replace `codex` with `google` or `g
 
 ```sh
 ~/.local/share/quotaglow/bin/noctalia-codex-usage --refresh
-~/.local/share/quotaglow/bin/noctalia-codex-usage --no-refresh
+~/.local/share/quotaglow/bin/noctalia-codex-usage --no-refresh --graphs
 ```
 
-The output can contain personal usage and billing details. Keep it out of public issues and screenshots. To stop a widget, remove its bar entry and disable the plugin with, for example, `noctalia msg plugins disable k-med/codex-usage`.
+The `--graphs` flag includes the panel’s `quota_graphs` data. The output can contain personal usage and billing details. Keep it out of public issues and screenshots. To stop a widget, remove its bar entry and disable the plugin with, for example, `noctalia msg plugins disable k-med/codex-usage`.
 
 ## Privacy and optional settings
 
 - Collectors use the signed-in CLI. Provider refreshes can contact the provider. The helpers store selected quota, plan, model, usage and billing fields in per-user files under `${XDG_CACHE_HOME:-$HOME/.cache}/quotaglow/{codex,google,grok}`. Noctalia stores preferences separately. The cache is local and unencrypted. Stop the widget and clear its provider directory when switching accounts.
+- Each provider’s `quota-history.sqlite3` stores timestamps, pool and tier names, window lengths, resets and percentages used. New readings prune samples older than eight days. History uses the existing provider refreshes and works with local session analysis off. Two accounts on the same tier can share a history unless you clear that cache.
 - Local session analysis is off by default. Starting Noctalia with `QUOTAGLOW_LOCAL_STATS=1` enables a Codex fallback to recent session log tails, local Antigravity transcript counts and CLI preferences, and local Grok session usage counts. The token indexes keep file fingerprints, metadata and numerical totals. Unset the variable and restart Noctalia to stop local analysis. Previously written cache files can remain until cleared.
 - Billing fields are empty initially. If filled, the saved amount and date are passed as local process arguments, which may be visible to other users on a shared machine. Entering only a USD price enables an AUD estimate based on a public ECB exchange-rate download. That request contains no billing inputs. Leave these optional fields empty to avoid the conversion request.
 - Never enter credentials into panel settings. Dashboard and guide buttons open provider sites in your browser only when clicked.

@@ -168,6 +168,11 @@ class Commands(unittest.TestCase):
                 self.call("show", "codex", "--demo", command=(command,)).strip(), "Codex 61%"
             )
             self.assertEqual(len(list(root.glob("plugins/*/plugin.toml"))), 4)
+            self.assertEqual(len(list(root.glob("plugins/*/graphs.luau"))), 3)
+            for provider in ("codex", "google", "grok"):
+                helper = root / f"bin/noctalia-{provider}-usage"
+                reading = self.call("--no-refresh", "--graphs", command=(helper,))
+                self.assertEqual(json.loads(reading)["quota_graphs"], [])
         self.assertFalse((self.home / ".config").exists())
         self.call("--uninstall", "--apply", command=installer)
         self.assertFalse(root.exists())

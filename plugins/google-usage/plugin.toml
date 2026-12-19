@@ -1,6 +1,6 @@
 id = "k-med/google-usage"
 name = "Google Usage"
-version = "1.0.0"
+version = "1.1.0"
 plugin_api = 55
 author = "k-med"
 description = "Google Antigravity usage, plan benefits, credits, billing and activity."

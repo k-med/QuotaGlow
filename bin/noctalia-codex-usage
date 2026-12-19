@@ -21,6 +21,10 @@ from decimal import Decimal
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+# The isolated launcher does not add the checkout or install root to sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from quotaglow import __version__, history  # noqa: E402
+
 HOME = Path.home()
 CODEX_HOME = Path(os.environ.get("CODEX_HOME", HOME / ".codex"))
 CACHE_ROOT = Path(os.environ.get("XDG_CACHE_HOME", ""))
@@ -212,7 +216,7 @@ class AppServer:
             self.messages.put(None)
         threading.Thread(target=read, daemon=True).start()
         try:
-            self.call("initialize", {"clientInfo": {"name": "noctalia_usage_widget", "version": "1.0.0"}})
+            self.call("initialize", {"clientInfo": {"name": "noctalia_usage_widget", "version": __version__}})
             self.send({"method": "initialized"})
         except BaseException:
             self.__exit__(None, None, None)
@@ -391,6 +395,7 @@ def refresh_worker(force=False, with_exchange_rate=False):
         try:
             data = native_snapshot()
             save(SNAPSHOT, data)
+            history.record(CACHE, data)
             save(STATE, {"attempted_at": now, "refreshing": False, "ok": True})
         except (OSError, RuntimeError, TimeoutError, ValueError, TypeError, AttributeError, OverflowError, subprocess.SubprocessError):
             previous = load(SNAPSHOT)
@@ -794,6 +799,7 @@ def main():
     parser.add_argument("--force", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--with-exchange-rate", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--refresh", action="store_true", help="Request an asynchronous account refresh")
+    parser.add_argument("--graphs", action="store_true", help="Include short and weekly usage graphs")
     parser.add_argument("--no-refresh", action="store_true", help="Render the saved snapshot without starting a refresh")
     parser.add_argument("--billing-amount-aud", default="", help="Recurring subscription charge in AUD, including tax")
     parser.add_argument("--billing-amount-usd", default="", help="Recurring USD charge to estimate in AUD when no AUD amount is set")
@@ -823,7 +829,10 @@ def main():
     billing = {"amount_aud": args.billing_amount_aud, "amount_usd": args.billing_amount_usd,
                "payment_date": args.billing_date, "cycle": args.billing_cycle}
     planner = {"target": args.usage_target_percent, "api_credit_status": args.api_credit_status}
-    print(json.dumps(present(data, load(STATE, {}), billing=billing, exchange_rate=load(EXCHANGE_RATE), planner=planner)))
+    result = present(data, load(STATE, {}), billing=billing, exchange_rate=load(EXCHANGE_RATE), planner=planner)
+    if args.graphs:
+        result["quota_graphs"] = history.charts(CACHE, data, result)
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

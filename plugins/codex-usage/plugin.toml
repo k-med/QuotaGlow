@@ -1,6 +1,6 @@
 id = "k-med/codex-usage"
 name = "Codex Usage"
-version = "1.0.0"
+version = "1.1.0"
 plugin_api = 55
 author = "k-med"
 description = "ChatGPT and Codex usage, plan benefits, credits, billing and activity."

@@ -1,5 +1,7 @@
 local client = require("./client.luau")
 local benefits = require("./benefits.luau")
+local drawGraphs = require("./graphs.luau")
+local selectedPool = 1
 local current = nil
 local busy = false
 local visible = false
@@ -88,7 +90,7 @@ local function usageTab(rows, data)
     local old = data.stale or data.auth_required or plan.status == "stale" or plan.status == "reset_due"
     local color = old and "#fdbc4b" or client.color(plan.color, "primary")
     local fraction = math.max(0, math.min(1, plan.remaining / 100))
-    local parts = {
+    table.insert(rows, card({
       ui.row({gap = 14, align = "center"}, {
         ui.ring({progress = fraction, width = 54, height = 54, thickness = 5, fill = color, track = "surface_container_highest"}),
         ui.column({gap = 3, flexGrow = 1}, {
@@ -97,8 +99,9 @@ local function usageTab(rows, data)
         }),
         text(plan.status == "reset_due" and "Reset due" or plan.time_left and ("Resets in " .. plan.time_left) or "", 15, "on_surface", "medium"),
       }),
-      pair("Reset time", plan.reset_time or "Unknown"),
-    }
+    }))
+    drawGraphs(rows, data.quota_graphs, selectedPool)
+    local parts = {pair("Reset time", plan.reset_time or "Unknown")}
     if plan.status == "ready" and not old then
       local unit = plan.pace_unit == "points/hour" and "hour" or "day"
       local amount = plan.pace_amount < 0.05 and "<0.1" or string.format("%.1f", plan.pace_amount)
@@ -266,10 +269,11 @@ local function fetch(force)
       end
     end
     if visible then render() end
-  end)
+  end, true)
 end
 
 function onOpen()
+  selectedPool = 1
   visible = true
   activeTab = "usage"
   render()
@@ -279,6 +283,8 @@ function onClose() visible = false end
 function update() if visible and os.time() - lastFetch >= 3 then fetch(false) end end
 function onRefresh() fetch(true) end
 function onDashboard() client.dashboard() end
+function onMainPool() selectedPool = 1 render() end
+function onPartnerPool() selectedPool = 2 render() end
 function onUsageTab() activeTab = "usage" render() end
 function onPlanTab() activeTab = "plan" render() end
 function onCreditsTab() activeTab = "credits" render() end
