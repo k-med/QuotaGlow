@@ -1,12 +1,12 @@
 # QuotaGlow
 
-**See how much AI usage you have left and when it resets.** Keep one number in your Linux bar, click for a breakdown, or compare providers in your terminal.
+**AI quotas at a glance, right in your Linux bar.** See what's left and when it resets. Click a ring for the full breakdown.
 
-[Download v1.0.0](https://github.com/k-med/QuotaGlow/releases/tag/v1.0.0) · [Bar examples](docs/bars.md) · [Noctalia setup](docs/quick-widget.md) · [Privacy](#privacy) · [MIT license](LICENSE)
+![QuotaGlow in the Noctalia top bar on Niri. Codex, Google Antigravity and Grok share one capsule with three rings, remaining percentages and reset times.](docs/niri-bar.png)
 
-![QuotaGlow in Kitty showing seven synthetic readings, separate reset windows and low-quota highlights](docs/dashboard.png)
+*Codex, Google Antigravity and Grok on Noctalia with Niri. Each ring shows the lowest remaining allowance for that provider.* [View with wallpaper](docs/niri-desktop.png)
 
-*The terminal dashboard running with synthetic data. Amber means 20% or less remains. Pink means 5% or less.*
+[Recreate this bar](docs/native.md#recreate-the-top-bar) · [Other bars](docs/bars.md) · [Download v1.0.0](https://github.com/k-med/QuotaGlow/releases/tag/v1.0.0) · [Privacy](#privacy) · [MIT license](LICENSE)
 
 ## Try it in a minute
 
@@ -15,7 +15,6 @@ You need Linux, Python 3.11 or newer and a UTF-8 terminal. The command uses the 
 ```sh
 git clone --branch v1.0.0 --depth 1 https://github.com/k-med/QuotaGlow.git
 cd QuotaGlow
-./bin/quotaglow dashboard --demo
 ./bin/quotaglow show codex --demo --format waybar
 ```
 
@@ -28,6 +27,8 @@ python3 install.py --apply
 ```
 
 The installer puts a copy in `~/.local/share/quotaglow` and a launcher in `~/.local/bin`. It leaves bar settings, provider settings and startup files alone. Add `~/.local/bin` to your PATH if needed, or use the full launcher path.
+
+Next, [set up the three Noctalia widgets pictured above](docs/native.md), try the [single-provider widget in demo mode](docs/quick-widget.md), or [connect another bar](docs/bars.md).
 
 ## Will it work without Niri?
 
@@ -61,6 +62,14 @@ Choose a row and follow its setup guide. Only the sources you select are queried
 | `custom` | Up to eight windows from another tool | [Numeric JSON feed](#custom-feed) |
 
 The compact label uses the smallest remaining percentage in the primary pool. A dash means unavailable, and a trailing `~` marks a potentially stale reading. Provider CLIs, plan eligibility and response formats can change. Treat the provider's own dashboard as the authority.
+
+### Terminal dashboard
+
+The same command that feeds the bar can show several providers in one view. Run `quotaglow dashboard --demo` to try it with sample data.
+
+![QuotaGlow in Kitty showing seven synthetic readings, separate reset windows and low-quota highlights](docs/dashboard.png)
+
+Amber means 20% or less remains. Pink means 5% or less.
 
 ```sh
 quotaglow show codex --mode dual
@@ -111,7 +120,7 @@ Omit the temporary cache override to feed your bar. Give each window a unique du
 - Keep keys out of dotfiles, configuration snippets and issue reports. The [provider guide](docs/providers.md) covers key handling and which network endpoints are used.
 - Local readings are stored unencrypted under `$XDG_CACHE_HOME/quotaglow` (default `~/.cache/quotaglow`). Mode choices use `$XDG_STATE_HOME/quotaglow` (default `~/.local/state/quotaglow`). Stop the widget and clear its cache before switching accounts.
 - Local session analysis is off by default. The [native guide](docs/native.md#privacy-and-optional-settings) explains the optional activity counts, billing fields and ECB currency conversion. Leave billing fields blank on shared machines because those inputs can appear in process arguments.
-- For public images use `quotaglow dashboard --demo` or a single `show` command with `--demo`. Other running widgets can still show real usage. Avoid sharing provider events, raw helper output or screenshots of your live bar.
+- For public images, prefer `quotaglow dashboard --demo` or a single `show` command with `--demo`. The top bar screenshots show live readings shared with permission. Check for usernames, notifications, app icons and other private details before sharing a screenshot.
 
 ## Updates and removal
 

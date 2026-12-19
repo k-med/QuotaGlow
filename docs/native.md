@@ -2,6 +2,8 @@
 
 The three detailed widgets use Noctalia plugin API 55. Noctalia draws the widgets and attached panels, so the panels do not call Niri or require a specific terminal. See the [main guide](../README.md) for the other bars and the portable output formats.
 
+![Three QuotaGlow usage rings in the center of the Noctalia bar on Niri](niri-bar.png)
+
 ## Connect the installed plugins
 
 First follow the [installation instructions](../README.md). The desktop shell needs access to Python 3.11+ and the provider command for each widget you enable. Sign in using that provider’s own CLI.
@@ -31,6 +33,16 @@ Add each enabled widget to your preferred bar in Noctalia’s bar settings. The 
 | Grok Usage | `k-med/grok-usage:usage` | `grok agent --no-leader stdio` for usage, billing limits and auto-top-up status |
 
 Click for details. Right-click to request a refresh. Scroll to cycle between sleek, minimal and labeled styles. Save your preferred startup style in the plugin settings. The ring shows the tightest remaining allowance in the primary pool. A tilde indicates a stale reading. The usage target adjusts the pacing guide and has no effect on your account. Plan comparisons are static reference material. Check the linked provider pages for current terms in your region.
+
+## Recreate the top bar
+
+The [desktop screenshot](niri-desktop.png) shows the three detailed widgets in a single [Noctalia capsule group](https://docs.noctalia.dev/noctalia/v5.8.0/bar/). Each percentage is paired with its reset countdown. Two pairs beside the Google icon represent two different quota windows.
+
+1. Enable the three plugins above. Select **Sleek** in each plugin's bar style settings.
+2. In the center of your top bar, arrange **Codex Usage**, **Google Usage** and **Grok Usage** in that order. Group the widgets into one capsule.
+3. Set the group fill to `surface_container`, opacity to 65%, radius and padding to 10, and widget spacing to 14. The screenshot uses a bar thickness of 40 and a scale of 1.15. Colors follow the desktop theme.
+
+If you prefer TOML, see the [matching bar example](../examples/bars/noctalia.toml). Keep your existing widgets and add `"group:quotaglow"` to your center list. Merge the capsule group and widget sections, changing the bar name if needed. Check the result with `noctalia config validate` after enabling the plugins.
 
 ## Diagnose a missing reading
 

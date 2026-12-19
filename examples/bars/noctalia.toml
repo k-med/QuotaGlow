@@ -1,0 +1,37 @@
+# Noctalia 5.8 · three QuotaGlow widgets in one capsule.
+# Enable the three detailed plugins first. See docs/native.md.
+# For an existing bar, add "group:quotaglow" to its center list, keep the
+# other entries, and merge the group and widget sections below.
+
+[bar.default]
+position = "top"
+center = ["group:quotaglow"]
+thickness = 40
+scale = 1.15
+margin_edge = 8
+background_opacity = 0.86
+border = "outline_variant"
+border_width = 1
+shadow = true
+compositor_blur = true
+
+[[bar.default.capsule_group]]
+id = "quotaglow"
+members = ["qg_codex", "qg_google", "qg_grok"]
+fill = "surface_container"
+opacity = 0.65
+radius = 10
+padding = 10
+widget_spacing = 14
+
+[widget.qg_codex]
+type = "k-med/codex-usage:usage"
+capsule = false
+
+[widget.qg_google]
+type = "k-med/google-usage:usage"
+capsule = false
+
+[widget.qg_grok]
+type = "k-med/grok-usage:usage"
+capsule = false
